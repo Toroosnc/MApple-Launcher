@@ -32,6 +32,9 @@ npm run tauri build -- --no-bundle
 ```
 
 The executable is written to `target\release\mapple-launcher.exe`.
+Release builds open as a GUI app without a console window; launching Minecraft also suppresses Java's console window.
+
+Windows shows **Unknown publisher** for unsigned executables. The release workflow can sign the executable when the repository has `WINDOWS_CERTIFICATE_PFX_BASE64` and `WINDOWS_CERTIFICATE_PASSWORD` secrets set to an Authenticode certificate issued to MAppleStudio. Keep the certificate private; do not commit it. The `MAppleStudio` bundle publisher label does not replace code signing or guarantee SmartScreen reputation.
 
 To cross-build the executable from Arch Linux, install LLVM, LLD, and Clang, then set up the Rust MSVC target and `cargo-xwin`:
 

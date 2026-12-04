@@ -87,6 +87,8 @@ pub(crate) fn launch_minecraft(
     };
     let client = reqwest::blocking::Client::builder()
         .user_agent("MAppleLauncher/0.1.1")
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|error| error.to_string())?;
     let game_dir = minecraft_dir()?;
@@ -433,9 +435,14 @@ pub(crate) fn launch_minecraft(
         ));
     }
     send(format!("Starting Minecraft {version_id}…"));
-    let child = Command::new(java)
-        .args(java_args)
-        .current_dir(&game_dir)
+    let mut command = Command::new(java);
+    command.args(java_args).current_dir(&game_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let child = command
         .spawn()
         .map_err(|error| format!("Could not start Java ({java}): {error}"))?;
     Ok(child)
@@ -575,37 +582,66 @@ pub(crate) fn download_verified(
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let temporary = path.with_extension("mapple-download");
-    let mut response = client
-        .get(url)
-        .send()
-        .and_then(|response| response.error_for_status())
-        .map_err(|error| format!("Download failed: {error}"))?;
-    let mut output = fs::File::create(&temporary).map_err(|error| error.to_string())?;
-    let mut hasher = Sha1::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let read = response
-            .read(&mut buffer)
-            .map_err(|error| format!("Could not read download: {error}"))?;
-        if read == 0 {
-            break;
+    for attempt in 0..3 {
+        let mut response = match client
+            .get(url)
+            .send()
+            .and_then(|response| response.error_for_status())
+        {
+            Ok(response) => response,
+            Err(error)
+                if attempt < 2
+                    && (error.is_timeout()
+                        || error.is_connect()
+                        || error.is_request()
+                        || error.status().is_some_and(|status| {
+                            status.is_server_error() || status.as_u16() == 429
+                        })) =>
+            {
+                std::thread::sleep(std::time::Duration::from_secs(attempt + 1));
+                continue;
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(format!("Download failed from {url}: {error}"));
+            }
+        };
+        let mut output = fs::File::create(&temporary).map_err(|error| error.to_string())?;
+        let mut hasher = Sha1::new();
+        let mut buffer = [0; 64 * 1024];
+        let result = loop {
+            match response.read(&mut buffer) {
+                Ok(0) => break Ok(()),
+                Ok(read) => {
+                    output
+                        .write_all(&buffer[..read])
+                        .map_err(|error| error.to_string())?;
+                    hasher.update(&buffer[..read]);
+                }
+                Err(error) => break Err(error.to_string()),
+            }
+        };
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temporary);
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_secs(attempt + 1));
+                continue;
+            }
+            return Err(format!("Download was interrupted from {url}: {error}"));
         }
-        output
-            .write_all(&buffer[..read])
-            .map_err(|error| error.to_string())?;
-        hasher.update(&buffer[..read]);
+        output.flush().map_err(|error| error.to_string())?;
+        let actual_sha1 = format!("{:x}", hasher.finalize());
+        if expected_sha1.is_some_and(|expected| actual_sha1 != expected) {
+            let _ = fs::remove_file(&temporary);
+            return Err("A downloaded Minecraft file failed its SHA-1 checksum.".into());
+        }
+        fs::rename(&temporary, path).map_err(|error| error.to_string())?;
+        if expected_sha1.is_none() {
+            fs::write(checksum_path, actual_sha1).map_err(|error| error.to_string())?;
+        }
+        return Ok(true);
     }
-    output.flush().map_err(|error| error.to_string())?;
-    let actual_sha1 = format!("{:x}", hasher.finalize());
-    if expected_sha1.is_some_and(|expected| actual_sha1 != expected) {
-        let _ = fs::remove_file(&temporary);
-        return Err("A downloaded Minecraft file failed its SHA-1 checksum.".into());
-    }
-    fs::rename(&temporary, path).map_err(|error| error.to_string())?;
-    if expected_sha1.is_none() {
-        fs::write(checksum_path, actual_sha1).map_err(|error| error.to_string())?;
-    }
-    Ok(true)
+    unreachable!()
 }
 
 pub(crate) fn cache_unverified_file(

@@ -44,6 +44,30 @@ jobs:
       - run: npm run build
       - run: cargo test --locked
       - run: cargo build --locked --release
+      - name: Sign Windows executable
+        env:
+          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        shell: pwsh
+        run: |
+          if (-not $env:WINDOWS_CERTIFICATE_PFX_BASE64 -and -not $env:WINDOWS_CERTIFICATE_PASSWORD) {
+            Write-Host "No code-signing certificate configured; publishing unsigned executable."
+            exit 0
+          }
+          if (-not $env:WINDOWS_CERTIFICATE_PFX_BASE64 -or -not $env:WINDOWS_CERTIFICATE_PASSWORD) {
+            throw "Configure both Windows code-signing secrets."
+          }
+          $certificate = Join-Path $env:RUNNER_TEMP "mapple-signing.pfx"
+          try {
+            [IO.File]::WriteAllBytes($certificate, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX_BASE64))
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName | Select-Object -Last 1
+            if (-not $signtool) { throw "Windows SDK signtool.exe was not found." }
+            & $signtool.FullName sign /fd SHA256 /f $certificate /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr https://timestamp.digicert.com /td SHA256 target/release/mapple-launcher.exe
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed with exit code $LASTEXITCODE." }
+          } finally {
+            Remove-Item $certificate -Force -ErrorAction SilentlyContinue
+          }
       - name: Publish Windows executable
         env:
           GH_TOKEN: ${{ github.token }}
