@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{Cursor, Read, Write},
     path::PathBuf,
-    process::Command,
+    process::{Child, Command, ExitStatus},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -19,7 +19,8 @@ use image::GenericImageView;
 use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
+use sysinfo::System;
 
 const ACCENT: Color32 = Color32::from_rgb(116, 128, 255);
 
@@ -128,6 +129,7 @@ struct Settings {
     profiles: Vec<String>,
     active_profile: usize,
     servers: Vec<Server>,
+    skin_variant: String,
 }
 
 impl Default for Settings {
@@ -135,12 +137,13 @@ impl Default for Settings {
         Self {
             theme: Theme::Dark,
             version: "latest release".into(),
-            memory_mb: 2048,
+            memory_mb: recommended_memory_mb_for(detected_ram_mb()),
             java_path: String::new(),
             microsoft_client_id: String::new(),
             profiles: vec!["Player".into()],
             active_profile: 0,
             servers: vec![],
+            skin_variant: "classic".into(),
         }
     }
 }
@@ -184,12 +187,13 @@ enum AuthEvent {
 
 enum LaunchEvent {
     Progress(String),
-    GameStarted,
-    Complete(Result<(), String>),
+    Started,
+    Failed(String),
 }
 
 struct Launcher {
     settings: Settings,
+    total_ram_mb: u64,
     config_path: PathBuf,
     page: Page,
     status: String,
@@ -202,9 +206,12 @@ struct Launcher {
     server_name: String,
     server_address: String,
     profile_name: String,
-    skin_file_path: String,
     skin_texture: Option<egui::TextureHandle>,
     skin_texture_key: String,
+    skin_picker_rx: Option<Receiver<Option<PathBuf>>>,
+    skin_upload_rx: Option<Receiver<Result<Vec<u8>, String>>>,
+    skin_preview_rx: Option<Receiver<Result<Option<Vec<u8>>, String>>>,
+    official_skin: Option<Vec<u8>>,
     editing_server: Option<usize>,
     system_dark: bool,
     account: Option<MinecraftAccount>,
@@ -212,11 +219,11 @@ struct Launcher {
     auth_url: Option<String>,
     auth_rx: Option<Receiver<AuthEvent>>,
     launch_rx: Option<Receiver<LaunchEvent>>,
-    game_running: bool,
 }
 
 impl Launcher {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let total_ram_mb = detected_ram_mb();
         let config_path = ProjectDirs::from("com", "MApple", "MApple Launcher")
             .map(|dirs| dirs.config_dir().join("settings.json"))
             .unwrap_or_else(|| PathBuf::from("mapple-settings.json"));
@@ -232,11 +239,15 @@ impl Launcher {
         {
             settings.profiles[settings.active_profile] = "Player".into();
         }
+        if settings.memory_mb == 800 {
+            settings.memory_mb = recommended_memory_mb_for(total_ram_mb);
+        }
         let system_dark = cc.egui_ctx.input(|input| {
             input.raw.system_theme.unwrap_or(egui::Theme::Dark) == egui::Theme::Dark
         });
         let mut this = Self {
             settings,
+            total_ram_mb,
             config_path,
             page: Page::Home,
             status: "Ready when you are.".into(),
@@ -249,9 +260,12 @@ impl Launcher {
             server_name: String::new(),
             server_address: String::new(),
             profile_name: String::new(),
-            skin_file_path: String::new(),
             skin_texture: None,
             skin_texture_key: String::new(),
+            skin_picker_rx: None,
+            skin_upload_rx: None,
+            skin_preview_rx: None,
+            official_skin: None,
             editing_server: None,
             system_dark,
             account: None,
@@ -259,7 +273,6 @@ impl Launcher {
             auth_url: None,
             auth_rx: None,
             launch_rx: None,
-            game_running: false,
         };
         this.apply_theme(&cc.egui_ctx);
         this.load_versions();
@@ -328,6 +341,19 @@ impl Launcher {
         });
     }
 
+    fn load_official_skin(&mut self) {
+        let Some(account) = self.account.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.skin_preview_rx = Some(rx);
+        self.official_skin = None;
+        self.skin_texture_key.clear();
+        thread::spawn(move || {
+            let _ = tx.send(fetch_official_skin(&account.access_token));
+        });
+    }
+
     fn begin_microsoft_login(&mut self) {
         let client_id = self.settings.microsoft_client_id.trim().to_owned();
         if client_id.is_empty() {
@@ -346,16 +372,16 @@ impl Launcher {
     }
 
     fn import_skin(&mut self, source: &std::path::Path) {
-        if self.account.is_some() {
-            self.status = "Sign out to set a local skin for an offline profile.".into();
-            return;
-        }
         let username = self.profile().to_owned();
         if !valid_offline_username(&username) {
             self.status = "Choose a valid offline profile name before importing a skin.".into();
             return;
         }
-        if source.extension().and_then(|ext| ext.to_str()) != Some("png") {
+        if !source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        {
             self.status = "Minecraft skins must be PNG files.".into();
             return;
         }
@@ -379,26 +405,68 @@ impl Launcher {
             Ok(()) => {
                 self.skin_texture = None;
                 self.skin_texture_key.clear();
-                self.status = format!("Imported an offline skin for {username}.");
+                self.status = format!("Imported a skin for {username}.");
             }
             Err(error) => self.status = format!("Could not import skin: {error}"),
         }
     }
 
+    fn choose_skin(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.skin_picker_rx = Some(rx);
+        thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .add_filter("Minecraft skin", &["png"])
+                .pick_file();
+            let _ = tx.send(path);
+        });
+    }
+
+    fn upload_skin(&mut self) {
+        let Some(account) = self.account.clone() else {
+            self.status = "Sign in with Microsoft before uploading a skin.".into();
+            return;
+        };
+        let path = match offline_skin_path(&account.username) {
+            Ok(path) if path.is_file() => path,
+            Ok(_) => {
+                self.status = "Choose a PNG skin before uploading it.".into();
+                return;
+            }
+            Err(error) => {
+                self.status = format!("Could not find the selected skin: {error}");
+                return;
+            }
+        };
+        let variant = self.settings.skin_variant.clone();
+        let (tx, rx) = mpsc::channel();
+        self.skin_upload_rx = Some(rx);
+        self.status = "Uploading skin to your official Minecraft profile…".into();
+        thread::spawn(move || {
+            let result = fs::read(path)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| upload_minecraft_skin(&account.access_token, bytes, &variant));
+            let _ = tx.send(result);
+        });
+    }
+
     fn refresh_skin_texture(&mut self, ctx: &egui::Context) {
-        let key = if self.account.is_none() {
-            offline_skin_path(self.profile())
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default()
+        let local = offline_skin_path(self.profile())
+            .ok()
+            .filter(|path| path.is_file())
+            .and_then(|path| fs::read(&path).ok().map(|bytes| (path, bytes)));
+        let (key, skin_bytes) = if let Some((path, bytes)) = local {
+            (format!("local:{}", path.display()), Some(bytes))
+        } else if let Some(bytes) = &self.official_skin {
+            (format!("official:{}", self.profile()), Some(bytes.clone()))
         } else {
-            String::new()
+            (format!("empty:{}", self.profile()), None)
         };
         if key == self.skin_texture_key {
             return;
         }
         self.skin_texture_key = key.clone();
-        self.skin_texture = fs::read(key)
-            .ok()
+        self.skin_texture = skin_bytes
             .and_then(|bytes| {
                 image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()
             })
@@ -428,15 +496,60 @@ impl Launcher {
             return;
         }
         let version = self.settings.version.clone();
+        let use_offline_skin =
+            account.is_none() && offline_skin_path(&username).is_ok_and(|path| path.is_file());
+        self.settings.memory_mb = self
+            .settings
+            .memory_mb
+            .clamp(512, maximum_memory_mb(self.total_ram_mb));
         let memory_mb = self.settings.memory_mb;
         let java_path = self.settings.java_path.clone();
         let (tx, rx) = mpsc::channel();
         self.launch_rx = Some(rx);
-        self.game_running = false;
         self.status = format!("Preparing Minecraft {version}…");
         thread::spawn(move || {
-            let result = launch_minecraft(&version, memory_mb, &java_path, username, account, &tx);
-            let _ = tx.send(LaunchEvent::Complete(result));
+            let result = launch_minecraft(
+                &version,
+                memory_mb,
+                &java_path,
+                username,
+                account,
+                use_offline_skin,
+                &tx,
+            );
+            match result {
+                Ok(mut child) => {
+                    let _ = tx.send(LaunchEvent::Progress(
+                        "Minecraft started. MApple will close shortly…".into(),
+                    ));
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(exit)) => {
+                                let _ = tx.send(LaunchEvent::Failed(game_exit_message(
+                                    minecraft_dir(),
+                                    exit,
+                                )));
+                                return;
+                            }
+                            Ok(None) if Instant::now() >= deadline => {
+                                let _ = tx.send(LaunchEvent::Started);
+                                return;
+                            }
+                            Ok(None) => thread::sleep(Duration::from_millis(200)),
+                            Err(error) => {
+                                let _ = tx.send(LaunchEvent::Failed(format!(
+                                    "Could not monitor Minecraft startup: {error}"
+                                )));
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(LaunchEvent::Failed(error));
+                }
+            }
         });
     }
 
@@ -509,7 +622,54 @@ impl Launcher {
         }
     }
 
+    fn remove_skin(&mut self) {
+        match offline_skin_path(self.profile())
+            .and_then(|path| fs::remove_file(path).map_err(|error| error.to_string()))
+        {
+            Ok(()) => {
+                self.skin_texture_key.clear();
+                self.status = "Removed the selected local skin.".into();
+            }
+            Err(error) => self.status = format!("Could not remove the local skin: {error}"),
+        }
+    }
+
     fn check_background(&mut self, ctx: &egui::Context) {
+        let picked_skin = self
+            .skin_picker_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(picked_skin) = picked_skin {
+            self.skin_picker_rx = None;
+            if let Some(path) = picked_skin {
+                self.import_skin(&path);
+            }
+        }
+        if let Some(rx) = &self.skin_upload_rx
+            && let Ok(result) = rx.try_recv()
+        {
+            self.status = match result {
+                Ok(bytes) => {
+                    self.official_skin = Some(bytes);
+                    self.skin_texture_key.clear();
+                    "Uploaded skin to your official Minecraft profile.".into()
+                }
+                Err(error) => format!("Could not upload skin: {error}"),
+            };
+            self.skin_upload_rx = None;
+        }
+        if let Some(rx) = &self.skin_preview_rx
+            && let Ok(result) = rx.try_recv()
+        {
+            match result {
+                Ok(skin) => self.official_skin = skin,
+                Err(error) => {
+                    self.status = format!("Could not load the official skin preview: {error}")
+                }
+            }
+            self.skin_preview_rx = None;
+            self.skin_texture_key.clear();
+        }
         if let Some(rx) = &self.version_rx
             && let Ok(result) = rx.try_recv()
         {
@@ -566,6 +726,7 @@ impl Launcher {
                             account.username
                         );
                         self.account = Some(account);
+                        self.load_official_skin();
                         self.auth_code = None;
                         self.auth_url = None;
                         self.auth_rx = None;
@@ -584,23 +745,12 @@ impl Launcher {
             for event in events {
                 match event {
                     LaunchEvent::Progress(message) => self.status = message,
-                    LaunchEvent::GameStarted => {
-                        self.game_running = true;
-                        self.status =
-                            "Minecraft is running. MApple is minimized until the game closes."
-                                .into();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                    }
-                    LaunchEvent::Complete(Ok(())) => {
-                        self.status = "Minecraft closed normally.".into();
-                        self.game_running = false;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    LaunchEvent::Started => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         self.launch_rx = None;
                     }
-                    LaunchEvent::Complete(Err(error)) => {
+                    LaunchEvent::Failed(error) => {
                         self.status = format!("Could not start Minecraft: {error}");
-                        self.game_running = false;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         self.launch_rx = None;
                     }
                 }
@@ -611,6 +761,9 @@ impl Launcher {
             || self.install_rx.is_some()
             || self.auth_rx.is_some()
             || self.launch_rx.is_some()
+            || self.skin_picker_rx.is_some()
+            || self.skin_upload_rx.is_some()
+            || self.skin_preview_rx.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -736,9 +889,7 @@ impl Launcher {
                         .add_enabled(
                             self.launch_rx.is_none(),
                             egui::Button::new(
-                                RichText::new(if self.game_running {
-                                    "Minecraft is running"
-                                } else if self.launch_rx.is_some() {
+                                RichText::new(if self.launch_rx.is_some() {
                                     "Starting Minecraft…"
                                 } else {
                                     "▶   Play"
@@ -1063,6 +1214,7 @@ impl Launcher {
         self.refresh_skin_texture(ui.ctx());
         let skin_texture = self.skin_texture.clone();
         let profiles = self.settings.profiles.clone();
+        let has_local_skin = offline_skin_path(self.profile()).is_ok_and(|path| path.is_file());
         Self::heading(ui, "Accounts", "Your profiles stay on this device.");
         Self::card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1112,20 +1264,25 @@ impl Launcher {
                         }
                     });
                 ui.add_space(8.0);
-                ui.label("Offline skin preview");
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [ui.available_width() - 112.0, 34.0],
-                        egui::TextEdit::singleline(&mut self.skin_file_path)
-                            .hint_text("Path to a 64 × 64 PNG skin"),
-                    );
-                    if ui.button("Import PNG").clicked() {
-                        let path = PathBuf::from(self.skin_file_path.trim());
-                        self.import_skin(&path);
-                    }
-                });
+                ui.label("Offline skin");
+                if ui
+                    .add_enabled(
+                        self.skin_picker_rx.is_none(),
+                        egui::Button::new(if self.skin_picker_rx.is_some() {
+                            "Choose a skin…"
+                        } else {
+                            "Choose PNG skin…"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.choose_skin();
+                }
+                if has_local_skin && ui.button("Remove local skin").clicked() {
+                    self.remove_skin();
+                }
                 ui.label(
-                    RichText::new("You can also drop a skin PNG onto MApple. It appears in the launcher preview; vanilla Minecraft does not apply custom offline skins in-game.")
+                    RichText::new("Your skin appears in the launcher preview. For supported Minecraft versions, MApple automatically installs Fabric and a client-only skin mod so it also appears in offline single-player.")
                         .size(12.0)
                         .color(ui.visuals().weak_text_color()),
                 );
@@ -1141,34 +1298,111 @@ impl Launcher {
                     RichText::new(format!("Minecraft profile · {}", account.uuid))
                         .color(ui.visuals().weak_text_color()),
                 );
+                if let Some(texture) = &skin_texture {
+                    Self::skin_preview(ui, texture);
+                }
+                ui.add_space(8.0);
+                if ui
+                    .add_enabled(
+                        self.skin_picker_rx.is_none(),
+                        egui::Button::new("Choose PNG skin…"),
+                    )
+                    .clicked()
+                {
+                    self.choose_skin();
+                }
+                if has_local_skin && ui.button("Remove selected PNG").clicked() {
+                    self.remove_skin();
+                }
+                egui::ComboBox::from_id_salt("official_skin_variant")
+                    .selected_text(if self.settings.skin_variant == "slim" {
+                        "Alex model (slim)"
+                    } else {
+                        "Steve model (classic)"
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(
+                                &mut self.settings.skin_variant,
+                                "classic".into(),
+                                "Steve model (classic)",
+                            )
+                            .clicked()
+                        {
+                            self.save();
+                        }
+                        if ui
+                            .selectable_value(
+                                &mut self.settings.skin_variant,
+                                "slim".into(),
+                                "Alex model (slim)",
+                            )
+                            .clicked()
+                        {
+                            self.save();
+                        }
+                    });
+                if ui
+                    .add_enabled(
+                        self.skin_upload_rx.is_none(),
+                        egui::Button::new(if self.skin_upload_rx.is_some() {
+                            "Uploading…"
+                        } else {
+                            "Upload to Minecraft profile"
+                        })
+                        .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    self.upload_skin();
+                }
+                ui.label(
+                    RichText::new("Uploading changes the skin on your official Minecraft account. A selected PNG is only uploaded when you press the button.")
+                        .size(12.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
                 ui.add_space(10.0);
                 if ui.button("Sign out and use offline profile").clicked() {
                     self.account = None;
+                    self.official_skin = None;
+                    self.skin_preview_rx = None;
+                    self.skin_upload_rx = None;
+                    self.skin_texture_key.clear();
                     self.status =
                         "Signed out. Microsoft access tokens are only held in memory.".into();
                 }
             } else {
-                ui.label("Register a public-client app for personal Microsoft accounts, enable public client flows, then paste its Application ID. Sign-in uses Microsoft's device-code flow and checks Minecraft ownership.");
+                ui.label("One-time setup: create your own Microsoft public-client app and paste its ID below. After that, the same button starts Microsoft sign-in and verifies Minecraft ownership.");
                 ui.add_space(8.0);
-                ui.label("Application (client) ID");
+                ui.label("Microsoft Application (client) ID");
                 if ui
                     .text_edit_singleline(&mut self.settings.microsoft_client_id)
                     .changed()
                 {
                     self.save();
                 }
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.auth_rx.is_none(),
-                            egui::Button::new("Sign in with Microsoft").fill(ACCENT),
-                        )
-                        .clicked()
-                    {
+                if ui
+                    .add_enabled(
+                        self.auth_rx.is_none(),
+                        egui::Button::new(if self.settings.microsoft_client_id.trim().is_empty() {
+                            "Set up Microsoft in browser"
+                        } else {
+                            "Continue with Microsoft"
+                        })
+                        .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    if self.settings.microsoft_client_id.trim().is_empty() {
+                        ui.ctx().open_url(egui::OpenUrl {
+                            url: "https://entra.microsoft.com/".into(),
+                            new_tab: true,
+                        });
+                        self.status = "Create a public-client app for personal Microsoft accounts, enable public client flows, then paste its Application ID here.".into();
+                    } else {
                         self.begin_microsoft_login();
                     }
-                    ui.hyperlink_to("Register an app", "https://entra.microsoft.com/");
-                });
+                }
                 if let (Some(code), Some(url)) = (&self.auth_code, &self.auth_url) {
                     ui.add_space(10.0);
                     ui.label(
@@ -1208,13 +1442,25 @@ impl Launcher {
             ui.separator();
             ui.label(RichText::new("MEMORY").strong());
             ui.add_space(5.0);
-            ui.label("This controls Minecraft's heap, not MApple's RAM. 2 GB is recommended; settings below 1 GB may cause Minecraft to crash.");
-            ui.add(
-                egui::Slider::new(&mut self.settings.memory_mb, 800..=16384)
-                    .step_by(128.0)
-                    .suffix(" MB"),
-            );
-            if ui.button("Save memory setting").clicked() {
+            let recommended_mb = recommended_memory_mb_for(self.total_ram_mb);
+            let maximum_mb = maximum_memory_mb(self.total_ram_mb);
+            ui.label(format!(
+                "Detected RAM: {:.1} GB. Recommended Minecraft heap: {} MB; the rest stays available for your system and other apps.",
+                self.total_ram_mb as f32 / 1024.0,
+                recommended_mb
+            ));
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.settings.memory_mb, 512..=maximum_mb)
+                        .step_by(128.0)
+                        .suffix(" MB"),
+                )
+                .changed()
+            {
+                self.save();
+            }
+            if ui.button("Use recommended memory").clicked() {
+                self.settings.memory_mb = recommended_mb;
                 self.save();
             }
             ui.add_space(12.0);
@@ -1247,12 +1493,18 @@ impl Launcher {
             ui.label("Current Minecraft releases need Java 21. MApple uses your configured path or Java on PATH.");
             ui.add_space(12.0);
             ui.separator();
-            ui.label(RichText::new("MAPPLE GAME FOLDER").strong());
-            if let Some(path) = minecraft_data_directory() {
+            ui.label(RichText::new("SAVED ON THIS PC").strong());
+            ui.label("MApple keeps settings, profiles, skins, game versions, assets, and mods on this computer.");
+            ui.label(
+                RichText::new(format!("Settings: {}", self.config_path.display()))
+                    .monospace()
+                    .size(11.0),
+            );
+            if let Some(path) = application_data_directory() {
                 ui.label(
-                    RichText::new(path.display().to_string())
+                    RichText::new(format!("MApple files: {}", path.display()))
                         .monospace()
-                        .size(12.0),
+                        .size(11.0),
                 );
             }
         });
@@ -1332,7 +1584,6 @@ impl eframe::App for Launcher {
                 .iter()
                 .find_map(|file| file.path.clone())
         }) {
-            self.skin_file_path = path.to_string_lossy().into_owned();
             self.import_skin(&path);
         }
         self.check_background(ctx);
@@ -1431,7 +1682,7 @@ impl eframe::App for Launcher {
                             ui.label(
                                 RichText::new(if failed {
                                     "!"
-                                } else if self.game_running {
+                                } else if self.launch_rx.is_some() {
                                     "▶"
                                 } else {
                                     "●"
@@ -1474,14 +1725,183 @@ fn offline_skin_path(username: &str) -> Result<PathBuf, String> {
         .join(format!("{username}.png")))
 }
 
+fn upload_minecraft_skin(
+    access_token: &str,
+    bytes: Vec<u8>,
+    variant: &str,
+) -> Result<Vec<u8>, String> {
+    if !matches!(variant, "classic" | "slim") {
+        return Err("Choose either the classic or slim skin model.".into());
+    }
+    if bytes.len() > 2 * 1024 * 1024
+        || image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            .map(|skin| skin.dimensions() != (64, 64))
+            .unwrap_or(true)
+    {
+        return Err("Choose a valid 64 × 64 PNG skin smaller than 2 MB.".into());
+    }
+    let file = reqwest::blocking::multipart::Part::bytes(bytes.clone())
+        .file_name("skin.png")
+        .mime_str("image/png")
+        .map_err(|error| error.to_string())?;
+    let response = reqwest::blocking::Client::new()
+        .post("https://api.minecraftservices.com/minecraft/profile/skins")
+        .bearer_auth(access_token)
+        .multipart(
+            reqwest::blocking::multipart::Form::new()
+                .text("variant", variant.to_owned())
+                .part("file", file),
+        )
+        .send()
+        .map_err(|error| format!("Could not reach Minecraft's skin service: {error}"))?;
+    if response.status().is_success() {
+        Ok(bytes)
+    } else {
+        let status = response.status();
+        let message = response
+            .json::<serde_json::Value>()
+            .ok()
+            .and_then(|body| body["errorMessage"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| status.to_string());
+        Err(format!(
+            "Minecraft's skin service rejected the upload: {message}"
+        ))
+    }
+}
+
+fn fetch_official_skin(access_token: &str) -> Result<Option<Vec<u8>>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("MAppleLauncher/0.1.0")
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let profile = client
+        .get("https://api.minecraftservices.com/minecraft/profile")
+        .bearer_auth(access_token)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.json::<serde_json::Value>())
+        .map_err(|error| format!("Could not read the Minecraft profile: {error}"))?;
+    let Some(url) = profile["skins"]
+        .as_array()
+        .and_then(|skins| skins.iter().find(|skin| skin["state"] == "ACTIVE"))
+        .and_then(|skin| skin["url"].as_str())
+    else {
+        return Ok(None);
+    };
+    if !url.starts_with("https://textures.minecraft.net/texture/") {
+        return Err("Minecraft returned an unexpected skin image URL.".into());
+    }
+    let bytes = client
+        .get(url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.bytes())
+        .map_err(|error| format!("Could not download the Minecraft skin image: {error}"))?
+        .to_vec();
+    image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .map_err(|error| format!("Minecraft returned an invalid skin image: {error}"))?;
+    Ok(Some(bytes))
+}
+
+fn fabric_library_path(coordinate: &str) -> Result<PathBuf, String> {
+    let parts = coordinate.split(':').collect::<Vec<_>>();
+    if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
+        return Err(format!(
+            "Fabric returned an invalid library coordinate: {coordinate}"
+        ));
+    }
+    let relative = format!(
+        "{}/{}/{}/{}-{}.jar",
+        parts[0].replace('.', "/"),
+        parts[1],
+        parts[2],
+        parts[1],
+        parts[2]
+    );
+    safe_child(&minecraft_dir()?, &format!("libraries/{relative}"))
+}
+
+fn rimskin_selection(username: &str, path: &std::path::Path, bytes: &[u8]) -> serde_json::Value {
+    let hash = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    serde_json::json!({
+        "hash": hash,
+        "file": path.to_string_lossy(),
+        "name": username,
+        "modelMode": "AUTO",
+        "model": "CLASSIC"
+    })
+}
+
+fn prepare_offline_skin_runtime(
+    client: &reqwest::blocking::Client,
+    version_id: &str,
+    username: &str,
+    game_dir: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let loaders = fetch_json(
+        client,
+        &format!("https://meta.fabricmc.net/v2/versions/loader/{version_id}"),
+    )?;
+    let loader_version = loaders
+        .as_array()
+        .and_then(|loaders| {
+            loaders
+                .iter()
+                .find(|loader| loader["loader"]["stable"] == true)
+                .or_else(|| loaders.first())
+        })
+        .and_then(|loader| loader["loader"]["version"].as_str())
+        .ok_or_else(|| format!("No Fabric loader is available for Minecraft {version_id}."))?;
+    let profile = fetch_json(
+        client,
+        &format!(
+            "https://meta.fabricmc.net/v2/versions/loader/{version_id}/{loader_version}/profile/json"
+        ),
+    )?;
+    install_mod_project("P7dR8mSH", version_id)
+        .map_err(|error| format!("Could not install required Fabric API: {error}"))?;
+    install_mod_project("3Ncia1Ot", version_id)
+        .map_err(|error| format!("Could not install first-person skin support: {error}"))?;
+    let mods_dir = game_dir.join("mods");
+    for entry in fs::read_dir(&mods_dir).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("offline-skins-") && name.ends_with(".jar"))
+        {
+            fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+    }
+    let skin_path = offline_skin_path(username)?;
+    let skin_bytes = fs::read(&skin_path)
+        .map_err(|error| format!("Could not read the selected offline skin: {error}"))?;
+    let skins_dir = game_dir.join("config/rimskin/skins");
+    fs::create_dir_all(&skins_dir).map_err(|error| error.to_string())?;
+    let rimskin_path = skins_dir.join(format!("{username}.png"));
+    fs::write(&rimskin_path, skin_bytes.clone()).map_err(|error| error.to_string())?;
+    fs::write(
+        game_dir.join("config/rimskin/selected_skin.json"),
+        serde_json::to_vec_pretty(&rimskin_selection(username, &rimskin_path, &skin_bytes))
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("Could not configure the offline skin: {error}"))?;
+    Ok(profile)
+}
+
 fn launch_minecraft(
     version_id: &str,
     memory_mb: u16,
     java_path: &str,
     offline_username: String,
     account: Option<MinecraftAccount>,
+    use_offline_skin: bool,
     events: &Sender<LaunchEvent>,
-) -> Result<(), String> {
+) -> Result<Child, String> {
     let send = |message: String| {
         let _ = events.send(LaunchEvent::Progress(message));
     };
@@ -1508,6 +1928,17 @@ fn launch_minecraft(
         .as_str()
         .ok_or("Mojang's version entry has no metadata URL.")?;
     let metadata = fetch_json(&client, version_url)?;
+    let fabric_profile = if use_offline_skin {
+        send("Preparing Fabric and offline skin support…".into());
+        Some(prepare_offline_skin_runtime(
+            &client,
+            version_id,
+            &offline_username,
+            &game_dir,
+        )?)
+    } else {
+        None
+    };
     drop(manifest);
     let version_dir = game_dir.join("versions").join(version_id);
     fs::create_dir_all(&version_dir).map_err(|error| error.to_string())?;
@@ -1518,10 +1949,10 @@ fn launch_minecraft(
     )
     .map_err(|error| error.to_string())?;
 
-    send(format!("Downloading Minecraft {version_id}…"));
+    send(format!("Checking Minecraft {version_id} cache…"));
     let client_jar = version_dir.join(format!("{version_id}.jar"));
     let client_download = &metadata["downloads"]["client"];
-    download_verified(
+    let mut downloaded_files = download_verified(
         &client,
         client_download["url"]
             .as_str()
@@ -1555,7 +1986,7 @@ fn launch_minecraft(
                 .as_str()
                 .ok_or("A Minecraft library has no artifact path.")?;
             let path = safe_child(&libraries_dir, relative)?;
-            download_verified(
+            downloaded_files |= download_verified(
                 &client,
                 artifact["url"]
                     .as_str()
@@ -1576,7 +2007,7 @@ fn launch_minecraft(
                     .as_str()
                     .ok_or("A Minecraft native library has no path.")?;
                 let path = safe_child(&libraries_dir, relative)?;
-                download_verified(
+                downloaded_files |= download_verified(
                     &client,
                     native["url"]
                         .as_str()
@@ -1587,9 +2018,37 @@ fn launch_minecraft(
                 extract_natives(&path, &natives_dir)?;
             }
         }
+        if let Some(profile) = &fabric_profile {
+            for library in profile["libraries"].as_array().into_iter().flatten() {
+                if !library_allowed(library, os) {
+                    continue;
+                }
+                let coordinate = library["name"]
+                    .as_str()
+                    .ok_or("Fabric returned a library without a Maven coordinate.")?;
+                let path = fabric_library_path(coordinate)?;
+                let relative = path
+                    .strip_prefix(game_dir.join("libraries"))
+                    .map_err(|error| error.to_string())?;
+                let url = format!(
+                    "{}/{}",
+                    library["url"]
+                        .as_str()
+                        .ok_or("Fabric returned a library without a Maven repository.")?
+                        .trim_end_matches('/'),
+                    relative.to_string_lossy().replace('\\', "/")
+                );
+                downloaded_files |=
+                    download_verified(&client, &url, &path, library["sha1"].as_str())?;
+                classpath.push(path);
+            }
+        }
     }
 
-    send("Downloading required Minecraft assets…".into());
+    if downloaded_files {
+        send("Downloaded required Minecraft files.".into());
+    }
+    send("Checking required Minecraft asset cache…".into());
     let assets_id = metadata["assetIndex"]["id"]
         .as_str()
         .ok_or("Mojang's version metadata has no asset index.")?;
@@ -1661,7 +2120,13 @@ fn launch_minecraft(
         };
     let replacements = [
         ("${auth_player_name}", player_name),
-        ("${version_name}", version_id),
+        (
+            "${version_name}",
+            fabric_profile
+                .as_ref()
+                .and_then(|profile| profile["id"].as_str())
+                .unwrap_or(version_id),
+        ),
         ("${game_directory}", game_dir_string.as_str()),
         ("${assets_root}", assets_root.as_str()),
         ("${assets_index_name}", assets_id),
@@ -1702,6 +2167,12 @@ fn launch_minecraft(
     if let Some(args) = metadata["arguments"]["jvm"].as_array() {
         java_args.extend(expand_arguments(args, os, &replacements));
     }
+    if let Some(args) = fabric_profile
+        .as_ref()
+        .and_then(|profile| profile["arguments"]["jvm"].as_array())
+    {
+        java_args.extend(expand_arguments(args, os, &replacements));
+    }
     let library_path_separator = if cfg!(target_os = "windows") {
         ";"
     } else {
@@ -1723,8 +2194,16 @@ fn launch_minecraft(
     } else {
         return Err("This Minecraft version has no supported launch arguments.".into());
     }
-    let main_class = metadata["mainClass"]
-        .as_str()
+    if let Some(args) = fabric_profile
+        .as_ref()
+        .and_then(|profile| profile["arguments"]["game"].as_array())
+    {
+        game_args.extend(expand_arguments(args, os, &replacements));
+    }
+    let main_class = fabric_profile
+        .as_ref()
+        .and_then(|profile| profile["mainClass"].as_str())
+        .or_else(|| metadata["mainClass"].as_str())
         .ok_or("Mojang's version metadata has no main class.")?;
     java_args.push(main_class.to_owned());
     java_args.extend(game_args);
@@ -1757,18 +2236,28 @@ fn launch_minecraft(
         ));
     }
     send(format!("Starting Minecraft {version_id}…"));
-    let mut child = Command::new(java)
+    let child = Command::new(java)
         .args(java_args)
         .current_dir(&game_dir)
         .spawn()
         .map_err(|error| format!("Could not start Java ({java}): {error}"))?;
-    let _ = events.send(LaunchEvent::GameStarted);
-    let exit = child
-        .wait()
-        .map_err(|error| format!("Could not monitor Minecraft: {error}"))?;
+    Ok(child)
+}
+
+fn game_exit_message(game_dir: Result<PathBuf, String>, exit: ExitStatus) -> String {
     if exit.success() {
-        Ok(())
+        "Minecraft closed normally.".into()
     } else {
+        let game_dir = match game_dir {
+            Ok(path) => path,
+            Err(error) => {
+                return format!(
+                    "Minecraft closed with exit code {}. Could not locate its game folder: {error}",
+                    exit.code()
+                        .map_or_else(|| "unknown".into(), |code| code.to_string())
+                );
+            }
+        };
         let log = game_dir.join("logs/latest.log");
         let details = fs::read_to_string(&log)
             .ok()
@@ -1790,11 +2279,11 @@ fn launch_minecraft(
                     .reduce(|summary, line| format!("{summary} | {line}"))
             })
             .unwrap_or_else(|| format!("See {}", log.display()));
-        Err(format!(
+        format!(
             "Minecraft closed with exit code {}. {details}",
             exit.code()
                 .map_or_else(|| "unknown".into(), |code| code.to_string())
-        ))
+        )
     }
 }
 
@@ -1811,8 +2300,26 @@ fn valid_offline_username(username: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn detected_ram_mb() -> u64 {
+    let mut system = System::new();
+    system.refresh_memory();
+    system.total_memory() / 1024 / 1024
+}
+
+fn maximum_memory_mb(total_ram_mb: u64) -> u16 {
+    total_ram_mb.saturating_sub(2048).clamp(512, 16_384) as u16
+}
+
+fn recommended_memory_mb_for(total_ram_mb: u64) -> u16 {
+    (total_ram_mb / 2).clamp(512, u64::from(maximum_memory_mb(total_ram_mb))) as u16
+}
+
+fn application_data_directory() -> Option<PathBuf> {
+    ProjectDirs::from("com", "MApple", "MApple Launcher").map(|dirs| dirs.data_dir().to_path_buf())
+}
+
 fn minecraft_data_directory() -> Option<PathBuf> {
-    ProjectDirs::from("com", "MApple", "MApple Launcher").map(|dirs| dirs.data_dir().join("game"))
+    application_data_directory().map(|path| path.join("game"))
 }
 
 fn lwjgl_native_directory(natives_dir: &std::path::Path, os: &str) -> PathBuf {
@@ -1856,7 +2363,7 @@ fn fetch_json(client: &reqwest::blocking::Client, url: &str) -> Result<serde_jso
         .send()
         .and_then(|response| response.error_for_status())
         .and_then(|response| response.json())
-        .map_err(|error| format!("Could not download Mojang metadata: {error}"))
+        .map_err(|error| format!("Could not download metadata: {error}"))
 }
 
 fn safe_child(root: &std::path::Path, relative: &str) -> Result<PathBuf, String> {
@@ -1876,15 +2383,22 @@ fn download_verified(
     url: &str,
     path: &std::path::Path,
     expected_sha1: Option<&str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if let Some(expected) = expected_sha1
         && path.is_file()
-        && sha1_file(path).as_deref() == Ok(expected)
+        && sha1_file(path)? == expected
     {
-        return Ok(());
+        return Ok(false);
+    }
+    let checksum_path = path.with_extension("mapple-sha1");
+    if expected_sha1.is_none() && cache_unverified_file(path, &checksum_path)? {
+        return Ok(false);
     }
     if path.is_file() {
         fs::remove_file(path).map_err(|error| error.to_string())?;
+    }
+    if checksum_path.is_file() {
+        fs::remove_file(&checksum_path).map_err(|error| error.to_string())?;
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -1911,11 +2425,34 @@ fn download_verified(
         hasher.update(&buffer[..read]);
     }
     output.flush().map_err(|error| error.to_string())?;
-    if expected_sha1.is_some_and(|expected| format!("{:x}", hasher.finalize()) != expected) {
+    let actual_sha1 = format!("{:x}", hasher.finalize());
+    if expected_sha1.is_some_and(|expected| actual_sha1 != expected) {
         let _ = fs::remove_file(&temporary);
         return Err("A downloaded Minecraft file failed its SHA-1 checksum.".into());
     }
-    fs::rename(&temporary, path).map_err(|error| error.to_string())
+    fs::rename(&temporary, path).map_err(|error| error.to_string())?;
+    if expected_sha1.is_none() {
+        fs::write(checksum_path, actual_sha1).map_err(|error| error.to_string())?;
+    }
+    Ok(true)
+}
+
+fn cache_unverified_file(
+    path: &std::path::Path,
+    checksum_path: &std::path::Path,
+) -> Result<bool, String> {
+    if !path.is_file() || fs::metadata(path).map_err(|error| error.to_string())?.len() == 0 {
+        return Ok(false);
+    }
+    let actual = sha1_file(path)?;
+    match fs::read_to_string(checksum_path) {
+        Ok(checksum) => Ok(checksum.trim() == actual),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::write(checksum_path, actual).map_err(|error| error.to_string())?;
+            Ok(true)
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn sha1_file(path: &std::path::Path) -> Result<String, String> {
@@ -2039,12 +2576,12 @@ fn download_assets(
         .build()
         .map_err(|error| error.to_string())?;
     let queue = Arc::new(Mutex::new(assets.to_vec()));
-    let completed = Arc::new(AtomicUsize::new(0));
+    let downloaded = Arc::new(AtomicUsize::new(0));
     let failure = Arc::new(Mutex::new(None::<String>));
     std::thread::scope(|scope| {
-        for _ in 0..8 {
+        for _ in 0..4 {
             let queue = Arc::clone(&queue);
-            let completed = Arc::clone(&completed);
+            let downloaded = Arc::clone(&downloaded);
             let failure = Arc::clone(&failure);
             let client = client.clone();
             let game_dir = game_dir.to_owned();
@@ -2075,18 +2612,22 @@ fn download_assets(
                         &hash[..2],
                         hash
                     );
-                    if let Err(error) = download_verified(&client, &url, &path, Some(&hash)) {
-                        if let Ok(mut failure) = failure.lock() {
-                            *failure = Some(error);
+                    match download_verified(&client, &url, &path, Some(&hash)) {
+                        Ok(true) => {
+                            let count = downloaded.fetch_add(1, Ordering::Relaxed) + 1;
+                            if count.is_multiple_of(50) {
+                                let _ = events.send(LaunchEvent::Progress(format!(
+                                    "Downloaded {count} Minecraft assets…"
+                                )));
+                            }
                         }
-                        break;
-                    }
-                    let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    if count.is_multiple_of(50) || count == assets.len() {
-                        let _ = events.send(LaunchEvent::Progress(format!(
-                            "Downloading Minecraft assets… {count}/{}",
-                            assets.len()
-                        )));
+                        Ok(false) => {}
+                        Err(error) => {
+                            if let Ok(mut failure) = failure.lock() {
+                                *failure = Some(error);
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -2096,7 +2637,18 @@ fn download_assets(
         .lock()
         .map_err(|_| "Asset download worker failed.".to_owned())?
         .take()
-        .map_or(Ok(()), Err)
+        .map_or_else(
+            || {
+                let count = downloaded.load(Ordering::Relaxed);
+                if count > 0 {
+                    let _ = events.send(LaunchEvent::Progress(format!(
+                        "Downloaded {count} Minecraft assets."
+                    )));
+                }
+                Ok(())
+            },
+            Err,
+        )
 }
 
 fn microsoft_login(
@@ -2329,7 +2881,12 @@ fn install_mod_project(project_id: &str, game_version: &str) -> Result<String, S
                 .map_err(|error| error.to_string())?;
             versions
                 .as_array()
-                .and_then(|versions| versions.first())
+                .and_then(|versions| {
+                    versions
+                        .iter()
+                        .find(|version| version["version_type"] == "release")
+                        .or_else(|| versions.first())
+                })
                 .cloned()
                 .ok_or_else(|| {
                     format!("No Fabric version for Minecraft {game_version} was found.")
@@ -2357,24 +2914,34 @@ fn install_mod_project(project_id: &str, game_version: &str) -> Result<String, S
         let expected_hash = file["hashes"]["sha512"]
             .as_str()
             .ok_or_else(|| "The mod download has no SHA-512 checksum.".to_owned())?;
-        let bytes = client
-            .get(
-                file["url"]
-                    .as_str()
-                    .ok_or("Mod file has no download URL.")?,
-            )
-            .send()
-            .and_then(|response| response.error_for_status())
-            .and_then(|response| response.bytes())
-            .map_err(|error| error.to_string())?;
-        let actual_hash = Sha512::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        if actual_hash != expected_hash {
-            return Err(format!("{filename} failed its SHA-512 checksum."));
+        let mod_path = mods_dir.join(filename);
+        let cached = fs::read(&mod_path).ok().is_some_and(|bytes| {
+            Sha512::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+                == expected_hash
+        });
+        if !cached {
+            let bytes = client
+                .get(
+                    file["url"]
+                        .as_str()
+                        .ok_or("Mod file has no download URL.")?,
+                )
+                .send()
+                .and_then(|response| response.error_for_status())
+                .and_then(|response| response.bytes())
+                .map_err(|error| error.to_string())?;
+            let actual_hash = Sha512::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if actual_hash != expected_hash {
+                return Err(format!("{filename} failed its SHA-512 checksum."));
+            }
+            fs::write(mod_path, bytes).map_err(|error| error.to_string())?;
         }
-        fs::write(mods_dir.join(filename), bytes).map_err(|error| error.to_string())?;
         installed.push(filename.to_owned());
 
         for dependency in version["dependencies"].as_array().into_iter().flatten() {
@@ -2479,6 +3046,15 @@ mod tests {
     }
 
     #[test]
+    fn memory_recommendation_scales_with_detected_ram_and_reserves_system_memory() {
+        assert_eq!(recommended_memory_mb_for(4096), 2048);
+        assert_eq!(maximum_memory_mb(4096), 2048);
+        assert_eq!(recommended_memory_mb_for(8192), 4096);
+        assert_eq!(maximum_memory_mb(8192), 6144);
+        assert_eq!(recommended_memory_mb_for(2048), 512);
+    }
+
+    #[test]
     fn lwjgl_search_path_matches_native_archive_layout() {
         let path = lwjgl_native_directory(std::path::Path::new("/game/natives"), "linux");
         let arch = if cfg!(target_arch = "aarch64") {
@@ -2511,6 +3087,51 @@ mod tests {
             safe_child(std::path::Path::new("/game"), "org/example/lib.jar").unwrap(),
             PathBuf::from("/game/org/example/lib.jar")
         );
+    }
+
+    #[test]
+    fn fabric_maven_coordinates_map_to_safe_library_paths() {
+        let path = fabric_library_path("org.ow2.asm:asm:9.10.1").unwrap();
+        assert!(path.ends_with("libraries/org/ow2/asm/asm/9.10.1/asm-9.10.1.jar"));
+        assert!(fabric_library_path("org.example:../bad:1").is_err());
+    }
+
+    #[test]
+    fn unchecksummed_fabric_files_are_reused_and_local_changes_are_detected() {
+        let root = std::env::temp_dir().join(format!(
+            "mapple-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("fabric-loader.jar");
+        let checksum = root.join("fabric-loader.mapple-sha1");
+        fs::write(&file, b"cached artifact").unwrap();
+
+        assert!(cache_unverified_file(&file, &checksum).unwrap());
+        assert!(cache_unverified_file(&file, &checksum).unwrap());
+        fs::write(&file, b"changed artifact").unwrap();
+        assert!(!cache_unverified_file(&file, &checksum).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rimskin_selection_points_at_the_copied_skin_and_autodetects_model() {
+        let selection =
+            rimskin_selection("Player", std::path::Path::new("/game/Player.png"), b"skin");
+        assert_eq!(selection["name"], "Player");
+        assert_eq!(selection["file"], "/game/Player.png");
+        assert_eq!(selection["modelMode"], "AUTO");
+        assert_eq!(selection["hash"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn existing_settings_default_to_the_classic_skin_model() {
+        let settings: Settings = serde_json::from_str(r#"{"version":"1.21.11"}"#).unwrap();
+        assert_eq!(settings.skin_variant, "classic");
     }
 
     #[test]
