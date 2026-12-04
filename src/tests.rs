@@ -1,0 +1,184 @@
+use std::{
+    fs,
+    io::{Cursor, Write},
+    path::PathBuf,
+};
+
+use crate::{game::*, models::*, settings::*, skins::*, window_icon};
+
+#[test]
+fn java_version_parser_supports_old_and_current_formats() {
+    assert_eq!(java_major_version("java version \"1.8.0_402\""), Some(8));
+    assert_eq!(java_major_version("openjdk version \"25.0.1\""), Some(25));
+    assert_eq!(java_major_version("java version unavailable"), None);
+}
+
+#[test]
+fn offline_profiles_use_valid_names_and_standard_offline_uuids() {
+    assert!(valid_offline_username("Steve_123"));
+    assert!(!valid_offline_username("ab"));
+    assert!(!valid_offline_username("name with spaces"));
+    assert_eq!(
+        offline_uuid("Steve"),
+        "5627dd98-e6be-3c21-b8a8-e92344183641"
+    );
+}
+
+#[test]
+fn vanilla_launch_rules_respect_os_and_features() {
+    let windows_only = serde_json::json!({
+        "rules": [
+            {"action": "allow", "os": {"name": "windows"}}
+        ]
+    });
+    assert!(library_allowed(&windows_only, "windows"));
+    assert!(!library_allowed(&windows_only, "linux"));
+
+    let demo_only = serde_json::json!({
+        "rules": [
+            {"action": "allow", "features": {"is_demo_user": true}}
+        ]
+    });
+    assert!(!library_allowed(&demo_only, "linux"));
+}
+
+#[test]
+fn libraries_identify_native_archives() {
+    let lwjgl = serde_json::json!({"name": "org.lwjgl:lwjgl-freetype:3:natives-linux"});
+    let netty = serde_json::json!({"name": "io.netty:netty-transport-native-epoll:4:linux-x86_64"});
+    assert!(is_native_library(&lwjgl));
+    assert!(is_native_library(&netty));
+}
+
+#[test]
+fn native_libraries_extract_to_the_java_search_directory() {
+    let root = std::env::temp_dir().join(format!(
+        "mapple-native-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let archive_path = root.join("native.zip");
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file("liblwjgl.so", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(b"test native").unwrap();
+    fs::write(&archive_path, archive.finish().unwrap().into_inner()).unwrap();
+
+    extract_natives(&archive_path, &root).unwrap();
+    assert_eq!(fs::read(root.join("liblwjgl.so")).unwrap(), b"test native");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn game_files_use_mapple_data_directory() {
+    let path = minecraft_data_directory().unwrap();
+    assert!(path.ends_with("game"));
+    assert!(!path.ends_with(".minecraft"));
+}
+
+#[test]
+fn memory_recommendation_scales_with_detected_ram_and_reserves_system_memory() {
+    assert_eq!(recommended_memory_mb_for(4096), 2048);
+    assert_eq!(maximum_memory_mb(4096), 2048);
+    assert_eq!(recommended_memory_mb_for(8192), 4096);
+    assert_eq!(maximum_memory_mb(8192), 6144);
+    assert_eq!(recommended_memory_mb_for(2048), 512);
+}
+
+#[test]
+fn lwjgl_search_path_matches_native_archive_layout() {
+    let path = lwjgl_native_directory(std::path::Path::new("/game/natives"), "linux");
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86") {
+        "x86"
+    } else {
+        "x64"
+    };
+    assert_eq!(
+        path,
+        PathBuf::from(format!("/game/natives/linux/{arch}/org/lwjgl"))
+    );
+}
+
+#[test]
+fn launch_arguments_expand_placeholders_without_splitting_values() {
+    let args = vec![
+        serde_json::json!("--username"),
+        serde_json::json!("${auth_player_name}"),
+    ];
+    let expanded = expand_arguments(&args, "linux", &[("${auth_player_name}", "Maple Player")]);
+    assert_eq!(expanded, ["--username", "Maple Player"]);
+}
+
+#[test]
+fn minecraft_paths_reject_parent_traversal() {
+    assert!(safe_child(std::path::Path::new("/game"), "../outside.jar").is_err());
+    assert_eq!(
+        safe_child(std::path::Path::new("/game"), "org/example/lib.jar").unwrap(),
+        PathBuf::from("/game/org/example/lib.jar")
+    );
+}
+
+#[test]
+fn fabric_maven_coordinates_map_to_safe_library_paths() {
+    let path = fabric_library_path("org.ow2.asm:asm:9.10.1").unwrap();
+    assert!(path.ends_with("libraries/org/ow2/asm/asm/9.10.1/asm-9.10.1.jar"));
+    assert!(fabric_library_path("org.example:../bad:1").is_err());
+}
+
+#[test]
+fn unchecksummed_fabric_files_are_reused_and_local_changes_are_detected() {
+    let root = std::env::temp_dir().join(format!(
+        "mapple-cache-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let file = root.join("fabric-loader.jar");
+    let checksum = root.join("fabric-loader.mapple-sha1");
+    fs::write(&file, b"cached artifact").unwrap();
+
+    assert!(cache_unverified_file(&file, &checksum).unwrap());
+    assert!(cache_unverified_file(&file, &checksum).unwrap());
+    fs::write(&file, b"changed artifact").unwrap();
+    assert!(!cache_unverified_file(&file, &checksum).unwrap());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rimskin_selection_points_at_the_copied_skin_and_autodetects_model() {
+    let selection = rimskin_selection("Player", std::path::Path::new("/game/Player.png"), b"skin");
+    assert_eq!(selection["name"], "Player");
+    assert_eq!(selection["file"], "/game/Player.png");
+    assert_eq!(selection["modelMode"], "AUTO");
+    assert_eq!(selection["hash"].as_str().unwrap().len(), 64);
+}
+
+#[test]
+fn existing_settings_default_to_the_classic_skin_model() {
+    let settings: Settings = serde_json::from_str(r#"{"version":"1.21.11"}"#).unwrap();
+    assert_eq!(settings.skin_variant, "classic");
+    assert!(matches!(settings.launch_mode, LaunchMode::Vanilla));
+}
+
+#[test]
+fn app_icon_is_a_complete_rgba_image() {
+    let icon = window_icon();
+    assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+    assert!(
+        icon.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 0)
+    );
+}

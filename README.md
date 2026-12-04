@@ -40,6 +40,19 @@ Then run the build commands above from a logged-in desktop session with X11 or W
 
 GitHub Actions builds and tests the project on Windows, Ubuntu, and Arch Linux for every push and pull request. Build output is placed in `target/release/` (`mapple-launcher.exe` on Windows).
 
+## Source layout
+
+- `src/main.rs` starts the desktop app and defines its window icon.
+- `src/app.rs` contains launcher state, navigation, and the Home, Versions, Mods, Servers, and Settings pages.
+- `src/app/accounts.rs` contains the Accounts page and profile controls.
+- `src/auth.rs` handles Microsoft device sign-in and Minecraft ownership checks.
+- `src/game.rs` prepares Minecraft files, resolves Java arguments, and launches the game.
+- `src/skins.rs` handles local skin selection, official skin upload/preview, and RimSkin setup.
+- `src/modrinth.rs` searches/installs mods and required dependencies.
+- `src/models.rs` defines shared launcher, account, and launch-event data types.
+- `src/settings.rs` loads app-data paths and calculates RAM-based memory settings.
+- `src/tests.rs` contains launcher unit tests.
+
 ## Microsoft sign-in
 
 Microsoft app registration is a one-time setup step, not a second sign-in method. In **Accounts**, choose **Set up Microsoft in browser**, register an app for personal Microsoft accounts, enable **Authentication → Advanced settings → Allow public client flows**, then paste its Application (client) ID into MApple. If the Microsoft portal reports `AADSTS50058`, sign in again in that browser. **Continue with Microsoft** then starts device-code sign-in and opens Microsoft's code page automatically; use a Microsoft account that owns Minecraft Java Edition. No password or client secret is requested. Access tokens stay in memory and you must sign in again after restarting MApple.
