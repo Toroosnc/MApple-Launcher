@@ -164,6 +164,28 @@ fn rimskin_selection_points_at_the_copied_skin_and_autodetects_model() {
 }
 
 #[test]
+fn removes_stale_skin_support_mods_without_touching_other_mods() {
+    let game_dir =
+        std::env::temp_dir().join(format!("mapple-skin-mod-cleanup-{}", std::process::id()));
+    let mods = game_dir.join("mods");
+    fs::create_dir_all(&mods).unwrap();
+    fs::write(mods.join("fabric-api-1.21.11.jar"), []).unwrap();
+    fs::write(mods.join("rimskin-1.21.11.jar"), []).unwrap();
+    fs::write(mods.join("fabric-api-0.168.0+26.3.jar"), []).unwrap();
+    fs::write(mods.join("rimskin-1.3-26.3.jar"), []).unwrap();
+    fs::write(mods.join("sodium.jar"), []).unwrap();
+
+    remove_offline_skin_mods(&game_dir, "26.3").unwrap();
+
+    assert!(!mods.join("fabric-api-1.21.11.jar").exists());
+    assert!(!mods.join("rimskin-1.21.11.jar").exists());
+    assert!(mods.join("fabric-api-0.168.0+26.3.jar").exists());
+    assert!(mods.join("rimskin-1.3-26.3.jar").exists());
+    assert!(mods.join("sodium.jar").exists());
+    fs::remove_dir_all(game_dir).unwrap();
+}
+
+#[test]
 fn existing_settings_default_to_the_classic_skin_model() {
     let settings: Settings = serde_json::from_str(r#"{"version":"1.21.11"}"#).unwrap();
     assert_eq!(settings.skin_variant, "classic");

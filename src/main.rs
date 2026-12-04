@@ -1,5 +1,5 @@
-mod app;
 mod auth;
+mod commands;
 mod game;
 mod models;
 mod modrinth;
@@ -9,28 +9,35 @@ mod skins;
 #[cfg(test)]
 mod tests;
 
-use app::Launcher;
+#[cfg(test)]
 use eframe::egui;
-use std::sync::Arc;
 
-pub(crate) const ACCENT: egui::Color32 = egui::Color32::from_rgb(116, 128, 255);
-
-fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 780.0])
-            .with_min_inner_size([860.0, 620.0])
-            .with_icon(Arc::new(window_icon()))
-            .with_title("MApple Launcher"),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "MApple Launcher",
-        options,
-        Box::new(|cc| Ok(Box::new(Launcher::new(cc)))),
-    )
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(commands::AuthState::default())
+        .invoke_handler(tauri::generate_handler![
+            commands::get_launcher_state,
+            commands::update_launcher_settings,
+            commands::get_release_versions,
+            commands::get_fabric_versions,
+            commands::set_game_version,
+            commands::set_offline_profile,
+            commands::set_auth_client_id,
+            commands::get_skin_preview,
+            commands::import_skin,
+            commands::remove_skin,
+            commands::set_skin_variant,
+            commands::upload_selected_skin,
+            commands::start_microsoft_login,
+            commands::sign_out,
+            commands::launch_game,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running MApple Launcher");
 }
 
+#[cfg(test)]
 fn window_icon() -> egui::IconData {
     let mut rgba = vec![0; 32 * 32 * 4];
     for y in 0..32 {
@@ -79,6 +86,7 @@ fn window_icon() -> egui::IconData {
     }
 }
 
+#[cfg(test)]
 fn point_in_polygon(point: egui::Pos2, vertices: &[egui::Pos2]) -> bool {
     let mut inside = false;
     let mut previous = vertices.len() - 1;

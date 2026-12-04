@@ -11,7 +11,7 @@ pub(crate) fn microsoft_login(
     events: &Sender<AuthEvent>,
 ) -> Result<MinecraftAccount, String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("MAppleLauncher/0.1.0")
+        .user_agent("MAppleLauncher/0.1.1")
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;

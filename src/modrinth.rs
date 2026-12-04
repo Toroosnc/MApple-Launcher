@@ -26,9 +26,35 @@ pub(crate) fn installed_mod_files() -> Result<Vec<String>, String> {
     Ok(files)
 }
 
+pub(crate) fn mod_project_supports(project_id: &str, game_version: &str) -> Result<bool, String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("MAppleLauncher/0.1.1")
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let game_versions =
+        serde_json::to_string(&[game_version]).map_err(|error| error.to_string())?;
+    let versions = client
+        .get(format!(
+            "https://api.modrinth.com/v2/project/{project_id}/version"
+        ))
+        .query(&[
+            ("game_versions", game_versions.as_str()),
+            ("loaders", "[\"fabric\"]"),
+        ])
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.json::<serde_json::Value>())
+        .map_err(|error| error.to_string())?;
+    Ok(versions
+        .as_array()
+        .is_some_and(|versions| !versions.is_empty()))
+}
+
 pub(crate) fn install_mod_project(project_id: &str, game_version: &str) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("MAppleLauncher/0.1.0")
+        .user_agent("MAppleLauncher/0.1.1")
+        .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|error| error.to_string())?;
     let mods_dir = minecraft_dir()?.join("mods");

@@ -4,32 +4,64 @@ A lightweight Rust desktop launcher prototype for Minecraft Java Edition.
 
 ## Build and run
 
-Install the stable Rust toolchain from [rustup.rs](https://rustup.rs), then run:
+Install the stable Rust toolchain from [rustup.rs](https://rustup.rs) and Node.js 20+, then run:
 
 ```sh
-cargo build --locked --release
+npm ci
+npm run tauri dev
+```
+
+For a standalone executable launched directly with Cargo, build the frontend first. Repeat `npm run build` only after changing the UI; the generated frontend is embedded in the executable:
+
+```sh
+npm run build
 cargo run --locked --release
 ```
 
+The `custom-protocol` Cargo feature embeds `ui/dist` in the app, so standalone launches no longer need a Vite server on `localhost:1420`. Use `npm run tauri dev` for hot-reload development, or `npm run tauri build` for a release bundle. The React frontend is in `ui/` (Vite, TypeScript, Tailwind CSS, Framer Motion, and Lucide); the Tauri v2 configuration is in `tauri.conf.json`.
+
 ### Windows
 
-Install the stable Rust toolchain and the Visual Studio C++ Build Tools, then run the commands above in PowerShell or a Developer Command Prompt.
+Install Node.js 20+ and the stable Rust toolchain, then run the commands above in PowerShell or a Developer Command Prompt.
+
+To build the Windows executable, run:
+
+```powershell
+npm ci
+npm run tauri build -- --no-bundle
+```
+
+The executable is written to `target\release\mapple-launcher.exe`.
+
+To cross-build the executable from Arch Linux, install LLVM, LLD, and Clang, then set up the Rust MSVC target and `cargo-xwin`:
+
+```sh
+sudo pacman -S --needed llvm lld clang
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+export PATH="$HOME/.cargo/bin:$PATH"
+npm ci
+npm run build:windows
+```
+
+The cross-built executable is `target/x86_64-pc-windows-msvc/release/mapple-launcher.exe`. `cargo-xwin` downloads the Windows SDK on the first build. This command builds the `.exe` without an installer.
 
 ### Ubuntu
 
-Install the native GUI build dependencies and Rust:
+Install the native GUI build dependencies, Node.js, and Rust:
 
 ```sh
 sudo apt update
 sudo apt install build-essential pkg-config libx11-dev libxkbcommon-dev libwayland-dev \
-  libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libgl1-mesa-dev
+  libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libgl1-mesa-dev \
+  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 ```
 
 Then run the build commands above. To launch the app, use a logged-in desktop session with X11 or Wayland.
 
 ### Arch Linux
 
-Install the native GUI build dependencies and Rust:
+Install the native GUI build dependencies, Node.js, and Rust:
 
 ```sh
 sudo pacman -Syu --needed base-devel rust cargo pkgconf libx11 libxkbcommon wayland \
@@ -38,24 +70,21 @@ sudo pacman -Syu --needed base-devel rust cargo pkgconf libx11 libxkbcommon wayl
 
 Then run the build commands above from a logged-in desktop session with X11 or Wayland.
 
+Tauri also requires WebKitGTK and the desktop indicator libraries:
+
+```sh
+sudo pacman -S --needed webkit2gtk-4.1 libayatana-appindicator librsvg
+```
+
 GitHub Actions builds and tests the project on Windows, Ubuntu, and Arch Linux for every push and pull request. Build output is placed in `target/release/` (`mapple-launcher.exe` on Windows).
-
-## Source layout
-
-- `src/main.rs` starts the desktop app and defines its window icon.
-- `src/app.rs` contains launcher state, navigation, and the Home, Versions, Mods, Servers, and Settings pages.
-- `src/app/accounts.rs` contains the Accounts page and profile controls.
-- `src/auth.rs` handles Microsoft device sign-in and Minecraft ownership checks.
-- `src/game.rs` prepares Minecraft files, resolves Java arguments, and launches the game.
-- `src/skins.rs` handles local skin selection, official skin upload/preview, and RimSkin setup.
-- `src/modrinth.rs` searches/installs mods and required dependencies.
-- `src/models.rs` defines shared launcher, account, and launch-event data types.
-- `src/settings.rs` loads app-data paths and calculates RAM-based memory settings.
-- `src/tests.rs` contains launcher unit tests.
 
 ## Microsoft sign-in
 
 Microsoft app registration is a one-time setup step, not a second sign-in method. In **Accounts**, choose **Set up Microsoft in browser**, register an app for personal Microsoft accounts, enable **Authentication → Advanced settings → Allow public client flows**, then paste its Application (client) ID into MApple. If the Microsoft portal reports `AADSTS50058`, sign in again in that browser. **Continue with Microsoft** then starts device-code sign-in and opens Microsoft's code page automatically; use a Microsoft account that owns Minecraft Java Edition. No password or client secret is requested. Access tokens stay in memory and you must sign in again after restarting MApple.
+
+## Connecting Rust commands
+
+The UI calls the existing Rust launcher logic through Tauri commands in `src/commands.rs`. Register commands in `tauri::generate_handler!` in `src/main.rs`, then call them with `invoke` from React. For example, `invoke("launch_game")` dispatches to `launch_game`, which reuses `game::launch_minecraft`; settings updates call `update_launcher_settings`, which writes the same per-user settings file. Rust errors returned as `Result<_, String>` reject the frontend promise and are shown in the UI.
 
 ## Features
 
@@ -66,8 +95,8 @@ Microsoft app registration is a one-time setup step, not a second sign-in method
 - Signed-in users can choose a local PNG, select the Steve/Alex model, and upload it to their official Minecraft profile using the authenticated Minecraft skin service.
 - MApple keeps Minecraft files, mods, and offline skin previews in its own application data folder instead of the standard `.minecraft` directory.
 - Minecraft memory recommendations are based on detected system RAM and leave memory available for the operating system.
-- Offline profile skin PNGs appear in the launcher preview. When an offline profile with a skin is launched, MApple installs a compatible Fabric Loader and RimSkin, which applies the selected skin to the player model and first-person hand. Choose the skin in MApple; RimSkin only renders it in-game and is configured automatically, with no separate in-game import required. Online authentication is unchanged.
-- Version selection populated from Mojang's official version manifest.
+- Offline profile skin PNGs appear in the launcher preview. When supported for the selected Minecraft version, MApple installs matching Fabric API and RimSkin versions to apply the skin in-game. If either mod does not support that version, MApple launches with Fabric without offline skin support; stale skin-support jars are removed so they cannot block that Minecraft version. Online authentication is unchanged.
+- Version selection includes Mojang's releases; Fabric mode filters to supported Minecraft versions and automatically selects a compatible release when needed.
 - Choose Vanilla or Fabric on Home or Versions; the selected launch type is saved with MApple settings.
 - Saved server entries, Java version detection, and RAM-aware configurable Minecraft heap memory.
 - Modrinth mod search, compatible Fabric file downloads, required dependency downloads, SHA-512 verification, and a basic mods-folder manager.
