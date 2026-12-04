@@ -64,7 +64,7 @@ pub(crate) fn upload_minecraft_skin(
 
 pub(crate) fn fetch_official_skin(access_token: &str) -> Result<Option<Vec<u8>>, String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("MAppleLauncher/0.1.0")
+        .user_agent(concat!("MAppleLauncher/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;

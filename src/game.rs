@@ -85,7 +85,7 @@ pub(crate) fn launch_minecraft(
         let _ = events.send(LaunchEvent::Progress(message));
     };
     let client = reqwest::blocking::Client::builder()
-        .user_agent("MAppleLauncher/0.1.0")
+        .user_agent(concat!("MAppleLauncher/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| error.to_string())?;
     let game_dir = minecraft_dir()?;
@@ -736,7 +736,7 @@ pub(crate) fn download_assets(
     events: &Sender<LaunchEvent>,
 ) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("MAppleLauncher/0.1.0")
+        .user_agent(concat!("MAppleLauncher/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| error.to_string())?;
     let queue = Arc::new(Mutex::new(assets.to_vec()));

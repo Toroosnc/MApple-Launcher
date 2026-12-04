@@ -38,7 +38,7 @@ sudo pacman -Syu --needed base-devel rust cargo pkgconf libx11 libxkbcommon wayl
 
 Then run the build commands above from a logged-in desktop session with X11 or Wayland.
 
-GitHub Actions builds and tests the project on Windows, Ubuntu, and Arch Linux for every push and pull request. Build output is placed in `target/release/` (`mapple-launcher.exe` on Windows).
+GitHub Actions builds and tests the project on Windows, Ubuntu, and Arch Linux for every push and pull request. Download the Windows `mapple-launcher.exe` from GitHub Releases; version tags build and publish it automatically.
 
 ## Source layout
 

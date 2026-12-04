@@ -28,7 +28,7 @@ pub(crate) fn installed_mod_files() -> Result<Vec<String>, String> {
 
 pub(crate) fn install_mod_project(project_id: &str, game_version: &str) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("MAppleLauncher/0.1.0")
+        .user_agent(concat!("MAppleLauncher/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| error.to_string())?;
     let mods_dir = minecraft_dir()?.join("mods");

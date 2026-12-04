@@ -148,7 +148,10 @@ impl Launcher {
         thread::spawn(move || {
             let result = reqwest::blocking::Client::new()
                 .get("https://launchermeta.mojang.com/mc/game/version_manifest_v2.json")
-                .header(reqwest::header::USER_AGENT, "MAppleLauncher/0.1.0")
+                .header(
+                    reqwest::header::USER_AGENT,
+                    concat!("MAppleLauncher/", env!("CARGO_PKG_VERSION")),
+                )
                 .send()
                 .and_then(|r| r.error_for_status())
                 .and_then(|r| r.json::<serde_json::Value>())
@@ -384,7 +387,10 @@ impl Launcher {
         thread::spawn(move || {
             let result = reqwest::blocking::Client::new()
                 .get("https://api.modrinth.com/v2/search")
-                .header(reqwest::header::USER_AGENT, "MAppleLauncher/0.1.0")
+                .header(
+                    reqwest::header::USER_AGENT,
+                    concat!("MAppleLauncher/", env!("CARGO_PKG_VERSION")),
+                )
                 .query(&[
                     ("query", query.as_str()),
                     ("facets", "[[\"project_type:mod\"]]"),
@@ -1302,7 +1308,7 @@ impl eframe::App for Launcher {
                             .color(ui.visuals().weak_text_color()),
                     );
                     ui.label(
-                        RichText::new("MAPPLE LAUNCHER  •  0.1.0")
+                        RichText::new(format!("MAPPLE LAUNCHER  •  {}", env!("CARGO_PKG_VERSION")))
                             .size(9.0)
                             .color(ui.visuals().weak_text_color()),
                     );
