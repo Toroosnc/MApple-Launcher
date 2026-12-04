@@ -38,7 +38,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         shell: pwsh
-        run: gh release create $env:RELEASE_TAG target/release/mapple-launcher.exe --repo $env:GH_REPO --title "MApple Launcher $env:RELEASE_TAG" --generate-notes
+        run: |
+          gh release view $env:RELEASE_TAG --repo $env:GH_REPO *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG target/release/mapple-launcher.exe --repo $env:GH_REPO --clobber
+          } else {
+            gh release create $env:RELEASE_TAG target/release/mapple-launcher.exe --repo $env:GH_REPO --title "MApple Launcher $env:RELEASE_TAG" --generate-notes
+          }
 
   ubuntu:
     runs-on: ubuntu-latest
