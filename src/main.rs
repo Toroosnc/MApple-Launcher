@@ -112,6 +112,13 @@ enum Theme {
     System,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum LaunchMode {
+    #[default]
+    Vanilla,
+    Fabric,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Server {
     name: String,
@@ -123,6 +130,7 @@ struct Server {
 struct Settings {
     theme: Theme,
     version: String,
+    launch_mode: LaunchMode,
     memory_mb: u16,
     java_path: String,
     microsoft_client_id: String,
@@ -137,6 +145,7 @@ impl Default for Settings {
         Self {
             theme: Theme::Dark,
             version: "latest release".into(),
+            launch_mode: LaunchMode::Vanilla,
             memory_mb: recommended_memory_mb_for(detected_ram_mb()),
             java_path: String::new(),
             microsoft_client_id: String::new(),
@@ -496,8 +505,7 @@ impl Launcher {
             return;
         }
         let version = self.settings.version.clone();
-        let use_offline_skin =
-            account.is_none() && offline_skin_path(&username).is_ok_and(|path| path.is_file());
+        let use_fabric = self.settings.launch_mode == LaunchMode::Fabric;
         self.settings.memory_mb = self
             .settings
             .memory_mb
@@ -509,13 +517,7 @@ impl Launcher {
         self.status = format!("Preparing Minecraft {version}…");
         thread::spawn(move || {
             let result = launch_minecraft(
-                &version,
-                memory_mb,
-                &java_path,
-                username,
-                account,
-                use_offline_skin,
-                &tx,
+                &version, memory_mb, &java_path, username, account, use_fabric, &tx,
             );
             match result {
                 Ok(mut child) => {
@@ -717,8 +719,12 @@ impl Launcher {
                         verification_uri,
                     } => {
                         self.auth_code = Some(user_code);
+                        ctx.open_url(egui::OpenUrl {
+                            url: verification_uri.clone(),
+                            new_tab: true,
+                        });
                         self.auth_url = Some(verification_uri);
-                        self.status = "Enter the displayed code in your browser to continue Microsoft sign-in.".into();
+                        self.status = "Enter the displayed code in the Microsoft browser page to continue sign-in.".into();
                     }
                     AuthEvent::Complete(Ok(account)) => {
                         self.status = format!(
@@ -955,6 +961,33 @@ impl Launcher {
                             }
                         }
                     });
+                ui.add_space(8.0);
+                ui.label("Game type");
+                ui.horizontal(|ui| {
+                    let vanilla_changed = ui
+                        .radio_value(
+                            &mut self.settings.launch_mode,
+                            LaunchMode::Vanilla,
+                            "Vanilla",
+                        )
+                        .changed();
+                    let fabric_changed = ui
+                        .radio_value(&mut self.settings.launch_mode, LaunchMode::Fabric, "Fabric")
+                        .changed();
+                    if vanilla_changed || fabric_changed {
+                        self.save();
+                    }
+                });
+                if self.settings.launch_mode == LaunchMode::Vanilla
+                    && offline_skin_path(self.profile()).is_ok_and(|path| path.is_file())
+                    && self.account.is_none()
+                {
+                    ui.label(
+                        RichText::new("Offline skin display requires Fabric.")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
             });
             Self::card(&mut cols[1], |ui| {
                 ui.label(RichText::new("ACTIVE PROFILE").strong());
@@ -1022,11 +1055,29 @@ impl Launcher {
                     }
                 });
             ui.add_space(16.0);
-            ui.label(RichText::new("Fabric Loader").strong());
-            ui.label("Fabric installation and loader version selection are not available yet.");
+            ui.label(RichText::new("Game type").strong());
+            ui.horizontal(|ui| {
+                let vanilla_changed = ui
+                    .radio_value(
+                        &mut self.settings.launch_mode,
+                        LaunchMode::Vanilla,
+                        "Vanilla",
+                    )
+                    .changed();
+                let fabric_changed = ui
+                    .radio_value(&mut self.settings.launch_mode, LaunchMode::Fabric, "Fabric")
+                    .changed();
+                if vanilla_changed || fabric_changed {
+                    self.save();
+                }
+            });
+            ui.label(match self.settings.launch_mode {
+                LaunchMode::Vanilla => "Launch the unmodified Minecraft client.",
+                LaunchMode::Fabric => "Launch with Fabric Loader and installed compatible mods.",
+            });
             ui.add_space(12.0);
             ui.label(RichText::new("Install status").strong());
-            ui.label("The selected vanilla version and its required files download automatically when you press Play.");
+            ui.label("Required game and loader files download automatically when you press Play.");
             ui.add_space(12.0);
             if ui.button("Refresh versions").clicked() {
                 self.load_versions();
@@ -1372,15 +1423,24 @@ impl Launcher {
                         "Signed out. Microsoft access tokens are only held in memory.".into();
                 }
             } else {
-                ui.label("One-time setup: create your own Microsoft public-client app and paste its ID below. After that, the same button starts Microsoft sign-in and verifies Minecraft ownership.");
+                ui.label("One-time setup: register a Microsoft public-client app for personal Microsoft accounts, then paste its Application (client) ID here. This opens Microsoft's app-registration portal; if it reports AADSTS50058, sign in again in the browser.");
                 ui.add_space(8.0);
-                ui.label("Microsoft Application (client) ID");
                 if ui
-                    .text_edit_singleline(&mut self.settings.microsoft_client_id)
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings.microsoft_client_id)
+                            .hint_text("Microsoft Application (client) ID"),
+                    )
                     .changed()
                 {
                     self.save();
                 }
+                ui.label(
+                    RichText::new(
+                        "Register for Personal Microsoft accounts only. Then open Authentication → Advanced settings, enable Allow public client flows, and copy the Application (client) ID from Overview.",
+                    )
+                    .size(12.0)
+                    .color(ui.visuals().weak_text_color()),
+                );
                 if ui
                     .add_enabled(
                         self.auth_rx.is_none(),
@@ -1395,10 +1455,10 @@ impl Launcher {
                 {
                     if self.settings.microsoft_client_id.trim().is_empty() {
                         ui.ctx().open_url(egui::OpenUrl {
-                            url: "https://entra.microsoft.com/".into(),
+                            url: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade".into(),
                             new_tab: true,
                         });
-                        self.status = "Create a public-client app for personal Microsoft accounts, enable public client flows, then paste its Application ID here.".into();
+                        self.status = "In App registrations, create an app for personal Microsoft accounts. If Microsoft shows AADSTS50058, click Sign in again in the browser.".into();
                     } else {
                         self.begin_microsoft_login();
                     }
@@ -1842,26 +1902,7 @@ fn prepare_offline_skin_runtime(
     username: &str,
     game_dir: &std::path::Path,
 ) -> Result<serde_json::Value, String> {
-    let loaders = fetch_json(
-        client,
-        &format!("https://meta.fabricmc.net/v2/versions/loader/{version_id}"),
-    )?;
-    let loader_version = loaders
-        .as_array()
-        .and_then(|loaders| {
-            loaders
-                .iter()
-                .find(|loader| loader["loader"]["stable"] == true)
-                .or_else(|| loaders.first())
-        })
-        .and_then(|loader| loader["loader"]["version"].as_str())
-        .ok_or_else(|| format!("No Fabric loader is available for Minecraft {version_id}."))?;
-    let profile = fetch_json(
-        client,
-        &format!(
-            "https://meta.fabricmc.net/v2/versions/loader/{version_id}/{loader_version}/profile/json"
-        ),
-    )?;
+    let profile = prepare_fabric_profile(client, version_id)?;
     install_mod_project("P7dR8mSH", version_id)
         .map_err(|error| format!("Could not install required Fabric API: {error}"))?;
     install_mod_project("3Ncia1Ot", version_id)
@@ -1893,15 +1934,44 @@ fn prepare_offline_skin_runtime(
     Ok(profile)
 }
 
+fn prepare_fabric_profile(
+    client: &reqwest::blocking::Client,
+    version_id: &str,
+) -> Result<serde_json::Value, String> {
+    let loaders = fetch_json(
+        client,
+        &format!("https://meta.fabricmc.net/v2/versions/loader/{version_id}"),
+    )?;
+    let loader_version = loaders
+        .as_array()
+        .and_then(|loaders| {
+            loaders
+                .iter()
+                .find(|loader| loader["loader"]["stable"] == true)
+                .or_else(|| loaders.first())
+        })
+        .and_then(|loader| loader["loader"]["version"].as_str())
+        .ok_or_else(|| format!("No Fabric loader is available for Minecraft {version_id}."))?;
+    let profile = fetch_json(
+        client,
+        &format!(
+            "https://meta.fabricmc.net/v2/versions/loader/{version_id}/{loader_version}/profile/json"
+        ),
+    )?;
+    Ok(profile)
+}
+
 fn launch_minecraft(
     version_id: &str,
     memory_mb: u16,
     java_path: &str,
     offline_username: String,
     account: Option<MinecraftAccount>,
-    use_offline_skin: bool,
+    use_fabric: bool,
     events: &Sender<LaunchEvent>,
 ) -> Result<Child, String> {
+    let use_offline_skin =
+        account.is_none() && offline_skin_path(&offline_username).is_ok_and(|path| path.is_file());
     let send = |message: String| {
         let _ = events.send(LaunchEvent::Progress(message));
     };
@@ -1928,14 +1998,22 @@ fn launch_minecraft(
         .as_str()
         .ok_or("Mojang's version entry has no metadata URL.")?;
     let metadata = fetch_json(&client, version_url)?;
-    let fabric_profile = if use_offline_skin {
-        send("Preparing Fabric and offline skin support…".into());
-        Some(prepare_offline_skin_runtime(
-            &client,
-            version_id,
-            &offline_username,
-            &game_dir,
-        )?)
+    let fabric_profile = if use_fabric {
+        send(if use_offline_skin {
+            "Preparing Fabric and offline skin support…".into()
+        } else {
+            "Preparing Fabric Loader…".into()
+        });
+        if use_offline_skin {
+            Some(prepare_offline_skin_runtime(
+                &client,
+                version_id,
+                &offline_username,
+                &game_dir,
+            )?)
+        } else {
+            Some(prepare_fabric_profile(&client, version_id)?)
+        }
     } else {
         None
     };
@@ -3132,6 +3210,7 @@ mod tests {
     fn existing_settings_default_to_the_classic_skin_model() {
         let settings: Settings = serde_json::from_str(r#"{"version":"1.21.11"}"#).unwrap();
         assert_eq!(settings.skin_variant, "classic");
+        assert!(matches!(settings.launch_mode, LaunchMode::Vanilla));
     }
 
     #[test]
