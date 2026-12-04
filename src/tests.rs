@@ -1,6 +1,7 @@
 use std::{
     fs,
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
+    net::TcpListener,
     path::PathBuf,
 };
 
@@ -71,6 +72,51 @@ fn native_libraries_extract_to_the_java_search_directory() {
 
     extract_natives(&archive_path, &root).unwrap();
     assert_eq!(fs::read(root.join("liblwjgl.so")).unwrap(), b"test native");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn interrupted_downloads_are_retried_before_failing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let mut request = [0; 1024];
+        first.read(&mut request).unwrap();
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\ncut")
+            .unwrap();
+        drop(first);
+
+        let (mut retry, _) = listener.accept().unwrap();
+        retry.read(&mut request).unwrap();
+        retry
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\ncomplete")
+            .unwrap();
+    });
+    let root = std::env::temp_dir().join(format!(
+        "mapple-download-retry-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("artifact.jar");
+    let client = reqwest::blocking::Client::new();
+
+    assert!(
+        download_verified(
+            &client,
+            &format!("http://{address}/artifact.jar"),
+            &path,
+            None
+        )
+        .unwrap()
+    );
+    server.join().unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"complete");
     fs::remove_dir_all(root).unwrap();
 }
 
