@@ -117,13 +117,44 @@ impl Launcher {
         } else {
             egui::Visuals::light()
         };
+        style.visuals.window_fill = if dark {
+            Color32::from_rgb(25, 26, 30)
+        } else {
+            Color32::from_rgb(246, 247, 249)
+        };
+        style.visuals.panel_fill = if dark {
+            Color32::from_rgb(30, 31, 36)
+        } else {
+            Color32::from_rgb(239, 241, 245)
+        };
+        style.visuals.extreme_bg_color = if dark {
+            Color32::from_rgb(39, 40, 46)
+        } else {
+            Color32::WHITE
+        };
+        style.visuals.faint_bg_color = if dark {
+            Color32::from_rgb(34, 35, 40)
+        } else {
+            Color32::from_rgb(248, 249, 251)
+        };
         style.visuals.window_corner_radius = 16.into();
         style.visuals.widgets.noninteractive.corner_radius = 10.into();
         style.visuals.widgets.inactive.corner_radius = 9.into();
         style.visuals.widgets.hovered.corner_radius = 9.into();
         style.visuals.widgets.active.corner_radius = 9.into();
+        style.visuals.widgets.inactive.bg_fill = if dark {
+            Color32::from_rgb(47, 48, 54)
+        } else {
+            Color32::from_rgb(248, 249, 251)
+        };
+        style.visuals.widgets.hovered.bg_fill = if dark {
+            Color32::from_rgb(59, 60, 68)
+        } else {
+            Color32::from_rgb(231, 234, 240)
+        };
         style.visuals.selection.bg_fill = ACCENT;
         style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        style.spacing.button_padding = Vec2::new(12.0, 8.0);
         ctx.set_style(style);
     }
 
@@ -148,7 +179,7 @@ impl Launcher {
         thread::spawn(move || {
             let result = reqwest::blocking::Client::new()
                 .get("https://launchermeta.mojang.com/mc/game/version_manifest_v2.json")
-                .header(reqwest::header::USER_AGENT, "MAppleLauncher/0.1.0")
+                .header(reqwest::header::USER_AGENT, "MAppleLauncher/0.1.1")
                 .send()
                 .and_then(|r| r.error_for_status())
                 .and_then(|r| r.json::<serde_json::Value>())
@@ -384,7 +415,7 @@ impl Launcher {
         thread::spawn(move || {
             let result = reqwest::blocking::Client::new()
                 .get("https://api.modrinth.com/v2/search")
-                .header(reqwest::header::USER_AGENT, "MAppleLauncher/0.1.0")
+                .header(reqwest::header::USER_AGENT, "MAppleLauncher/0.1.1")
                 .query(&[
                     ("query", query.as_str()),
                     ("facets", "[[\"project_type:mod\"]]"),
@@ -592,33 +623,21 @@ impl Launcher {
         }
     }
 
-    fn title(&self) -> &'static str {
-        match self.page {
-            Page::Home => "Home",
-            Page::Versions => "Versions",
-            Page::Mods => "Mods",
-            Page::Modpacks => "Modpacks",
-            Page::Servers => "Servers",
-            Page::Accounts => "Accounts",
-            Page::Settings => "Settings",
-        }
-    }
-
     fn card<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
         egui::Frame::new()
             .fill(ui.visuals().extreme_bg_color)
             .shadow(egui::Shadow {
-                offset: [0, 3],
-                blur: 12,
+                offset: [0, 4],
+                blur: 16,
                 spread: 0,
-                color: Color32::from_black_alpha(22),
+                color: Color32::from_black_alpha(28),
             })
             .stroke(Stroke::new(
                 1.0_f32,
                 ui.visuals().widgets.noninteractive.bg_stroke.color,
             ))
-            .corner_radius(16)
-            .inner_margin(20)
+            .corner_radius(18)
+            .inner_margin(22)
             .show(ui, content)
             .inner
     }
@@ -685,27 +704,24 @@ impl Launcher {
         Self::heading(
             ui,
             "Good to see you.",
-            "Your Minecraft, just the way you like it.",
+            "Your worlds, versions, and community content in one place.",
         );
         Self::card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new("MAPPLE  /  JAVA EDITION")
-                            .size(11.0)
+                            .size(10.0)
                             .strong()
                             .color(ACCENT),
                     );
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(&self.settings.version).size(28.0).strong());
+                    ui.add_space(9.0);
+                    ui.label(RichText::new("Ready to play").size(28.0).strong());
                     ui.label(format!(
-                        "{}  ·  {}",
+                        "{}  ·  {}  ·  {} MB RAM",
+                        self.settings.version,
                         self.profile(),
-                        if self.account.is_some() {
-                            "Microsoft account"
-                        } else {
-                            "Offline single-player"
-                        }
+                        self.settings.memory_mb
                     ));
                     ui.add_space(16.0);
                     if ui
@@ -713,16 +729,16 @@ impl Launcher {
                             self.launch_rx.is_none(),
                             egui::Button::new(
                                 RichText::new(if self.launch_rx.is_some() {
-                                    "Starting Minecraft…"
+                                    "Preparing…"
                                 } else {
-                                    "▶   Play"
+                                    "▶    Play Minecraft"
                                 })
-                                .size(16.0)
-                                .strong(),
+                                .strong()
+                                .size(15.0),
                             )
                             .fill(ACCENT)
-                            .corner_radius(11)
-                            .min_size(Vec2::new(150.0, 40.0)),
+                            .corner_radius(12)
+                            .min_size(Vec2::new(190.0, 44.0)),
                         )
                         .clicked()
                     {
@@ -741,29 +757,12 @@ impl Launcher {
         ui.add_space(14.0);
         ui.columns(2, |cols| {
             Self::card(&mut cols[0], |ui| {
-                ui.label(RichText::new("QUICK ACCESS").strong());
-                ui.add_space(10.0);
-                if self.account.is_some() {
-                    ui.label(format!("Microsoft account · {}", self.profile()));
-                } else {
-                    ui.label("Profile");
-                    egui::ComboBox::from_id_salt("home_profile")
-                        .selected_text(self.profile())
-                        .show_ui(ui, |ui| {
-                            for (i, profile) in profiles.iter().enumerate() {
-                                if ui
-                                    .selectable_value(&mut self.settings.active_profile, i, profile)
-                                    .changed()
-                                {
-                                    self.save();
-                                }
-                            }
-                        });
-                }
+                ui.label(RichText::new("PLAY CONFIGURATION").strong());
                 ui.add_space(8.0);
-                ui.label("Version");
+                ui.label("Minecraft version");
                 egui::ComboBox::from_id_salt("home_version")
                     .selected_text(&self.settings.version)
+                    .width(ui.available_width())
                     .show_ui(ui, |ui| {
                         for version in &versions {
                             if ui
@@ -779,7 +778,7 @@ impl Launcher {
                         }
                     });
                 ui.add_space(8.0);
-                ui.label("Game type");
+                ui.label("Loader");
                 ui.horizontal(|ui| {
                     let vanilla_changed = ui
                         .radio_value(
@@ -800,7 +799,7 @@ impl Launcher {
                     && self.account.is_none()
                 {
                     ui.label(
-                        RichText::new("Offline skin display requires Fabric.")
+                        RichText::new("Offline skin display in-game requires Fabric.")
                             .size(11.0)
                             .color(ui.visuals().weak_text_color()),
                     );
@@ -822,23 +821,85 @@ impl Launcher {
                         } else {
                             "Offline · single-player only"
                         });
-                        if ui.link("Manage profile  →").clicked() {
-                            self.page = Page::Accounts;
-                        }
                     });
                 });
+                if self.account.is_none() {
+                    ui.add_space(8.0);
+                    egui::ComboBox::from_id_salt("home_profile")
+                        .selected_text(self.profile())
+                        .show_ui(ui, |ui| {
+                            for (i, profile) in profiles.iter().enumerate() {
+                                if ui
+                                    .selectable_value(&mut self.settings.active_profile, i, profile)
+                                    .changed()
+                                {
+                                    self.save();
+                                }
+                            }
+                        });
+                }
+                if ui.link("Manage profiles and skins  →").clicked() {
+                    self.page = Page::Accounts;
+                }
+            });
+        });
+        ui.add_space(14.0);
+        ui.columns(2, |cols| {
+            Self::card(&mut cols[0], |ui| {
+                ui.label(RichText::new("QUICK ACTIONS").strong());
+                ui.add_space(8.0);
+                for (page, label, detail) in [
+                    (Page::Versions, "Versions", "Vanilla & Fabric"),
+                    (Page::Mods, "Mods", "Browse Modrinth"),
+                    (Page::Servers, "Servers", "Saved multiplayer"),
+                ] {
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 38.0],
+                            egui::Button::new(format!("{label}   ·   {detail}")).corner_radius(10),
+                        )
+                        .clicked()
+                    {
+                        self.page = page;
+                    }
+                }
+            });
+            Self::card(&mut cols[1], |ui| {
+                ui.label(RichText::new("YOUR PROFILE").strong());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if let Some(texture) = &skin_texture {
+                        Self::skin_preview(ui, texture);
+                    } else {
+                        ui.label(RichText::new("◉").size(34.0).color(ACCENT));
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(self.profile()).strong().size(17.0));
+                        ui.label(if self.account.is_some() {
+                            "Microsoft account"
+                        } else {
+                            "Offline · single-player only"
+                        });
+                    });
+                });
+                if ui.link("Manage accounts and skins  →").clicked() {
+                    self.page = Page::Accounts;
+                }
             });
         });
         ui.add_space(14.0);
         Self::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("FROM THE COMMUNITY").strong());
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("MODRINTH").strong());
+                    ui.label("Browse community mods. Modpack installation is not yet available.");
+                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.hyperlink_to("Modrinth", "https://modrinth.com");
+                    if ui.button("Explore mods  →").clicked() {
+                        self.page = Page::Mods;
+                    }
                 });
             });
-            ui.add_space(7.0);
-            ui.label("Discover community-made mods and modpacks from Modrinth.");
         });
     }
 
@@ -906,8 +967,8 @@ impl Launcher {
     fn render_mods(&mut self, ui: &mut egui::Ui) {
         Self::heading(
             ui,
-            "Mods",
-            "Browse Modrinth projects. Install requires a compatible Fabric setup.",
+            "Modrinth Marketplace",
+            "Find community mods compatible with your selected Minecraft version and Fabric.",
         );
         Self::card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -924,7 +985,7 @@ impl Launcher {
                 }
             });
             ui.add_space(8.0);
-            ui.label(RichText::new("Search results are mods; install selects a version compatible with the selected Minecraft release and Fabric.").size(12.0).color(ui.visuals().weak_text_color()));
+            ui.label(RichText::new("Search results are mods. Install selects a version compatible with your current Minecraft release and Fabric Loader.").size(12.0).color(ui.visuals().weak_text_color()));
         });
         ui.add_space(12.0);
         let installed = match installed_mod_files() {
@@ -952,36 +1013,42 @@ impl Launcher {
             }
         });
         ui.add_space(12.0);
-        for item in self.mods.clone() {
-            let mut install = None;
-            Self::card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&item.title).strong().size(16.0));
-                        ui.label(
-                            RichText::new(format!("by {}", item.author))
-                                .size(11.0)
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                        ui.label(
-                            RichText::new(format!("{} downloads", item.downloads))
-                                .size(11.0)
-                                .color(ui.visuals().weak_text_color()),
-                        );
+        let mut installs = Vec::new();
+        ui.columns(2, |columns| {
+            for (index, item) in self.mods.clone().iter().enumerate() {
+                let mut install = None;
+                Self::card(&mut columns[index % 2], |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&item.title).strong().size(16.0));
+                            ui.label(
+                                RichText::new(format!("by {}", item.author))
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} downloads", item.downloads))
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Install").clicked() {
+                                install = Some(item.project_id.clone());
+                            }
+                        });
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Install").clicked() {
-                            install = Some(item.project_id.clone());
-                        }
-                    });
+                    ui.add_space(7.0);
+                    ui.add(egui::Label::new(&item.description).wrap());
                 });
-                ui.add_space(7.0);
-                ui.label(&item.description);
-            });
-            if let Some(id) = install {
-                self.install_mod(&id);
+                if let Some(id) = install {
+                    installs.push(id);
+                }
+                columns[index % 2].add_space(10.0);
             }
-            ui.add_space(8.0);
+        });
+        for id in installs {
+            self.install_mod(&id);
         }
     }
 
@@ -1211,10 +1278,21 @@ impl Launcher {
         }
     }
 
+    fn title(&self) -> &'static str {
+        match self.page {
+            Page::Home => "Home",
+            Page::Versions => "Versions",
+            Page::Mods => "Mods",
+            Page::Modpacks => "Modpacks",
+            Page::Servers => "Servers",
+            Page::Accounts => "Accounts",
+            Page::Settings => "Settings",
+        }
+    }
+
     fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) -> bool {
-        ui.add_sized(
-            [ui.available_width(), 40.0],
-            egui::Button::new(RichText::new(format!("{icon}   {label}")).size(14.0))
+        ui.add(
+            egui::Button::new(RichText::new(format!("{icon}    {label}")).size(13.0))
                 .selected(selected)
                 .fill(if selected {
                     ui.visuals().selection.bg_fill
@@ -1222,7 +1300,8 @@ impl Launcher {
                     Color32::TRANSPARENT
                 })
                 .stroke(Stroke::NONE)
-                .corner_radius(10),
+                .corner_radius(9)
+                .min_size(Vec2::new(ui.available_width(), 36.0)),
         )
         .clicked()
     }
@@ -1248,26 +1327,37 @@ impl eframe::App for Launcher {
         }
         self.check_background(ctx);
         egui::SidePanel::left("sidebar")
-            .exact_width(228.0)
+            .exact_width(212.0)
             .frame(
                 egui::Frame::new()
                     .fill(ctx.style().visuals.panel_fill)
-                    .inner_margin(egui::Margin::same(18)),
+                    .inner_margin(egui::Margin::same(16))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        ctx.style().visuals.widgets.noninteractive.bg_stroke.color,
+                    )),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("M").size(30.0).strong().color(ACCENT));
+                    ui.label(RichText::new("M").size(28.0).strong().color(ACCENT));
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("MApple").size(18.0).strong());
+                        ui.label(RichText::new("MApple").size(16.0).strong());
                         ui.label(
-                            RichText::new("LAUNCHER")
+                            RichText::new("JAVA LAUNCHER")
                                 .size(9.0)
                                 .strong()
                                 .color(ui.visuals().weak_text_color()),
                         );
                     });
                 });
-                ui.add_space(30.0);
+                ui.add_space(28.0);
+                ui.label(
+                    RichText::new("PLAY")
+                        .size(10.0)
+                        .strong()
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.add_space(6.0);
                 for (page, icon, name) in [
                     (Page::Home, "⌂", "Home"),
                     (Page::Versions, "◷", "Versions"),
@@ -1279,41 +1369,35 @@ impl eframe::App for Launcher {
                         self.page = page;
                     }
                 }
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new("LIBRARY")
-                        .size(10.0)
-                        .strong()
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.add_space(7.0);
-                for (page, icon, name) in [
-                    (Page::Accounts, "◉", "Accounts"),
-                    (Page::Settings, "⚙", "Settings"),
-                ] {
-                    if Self::nav_item(ui, icon, name, self.page == page) {
-                        self.page = page;
-                    }
-                }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    if Self::nav_item(ui, "⚙", "Settings", self.page == Page::Settings) {
+                        self.page = Page::Settings;
+                    }
+                    if Self::nav_item(ui, "◉", "Accounts", self.page == Page::Accounts) {
+                        self.page = Page::Accounts;
+                    }
+                    ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Independent & open source")
+                        RichText::new(format!("MApple Launcher  ·  {}", env!("CARGO_PKG_VERSION")))
                             .size(10.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    ui.label(
-                        RichText::new("MAPPLE LAUNCHER  •  0.1.0")
-                            .size(9.0)
                             .color(ui.visuals().weak_text_color()),
                     );
                 });
             });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading(self.title());
+                ui.label(RichText::new(self.title()).size(19.0).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(self.profile()).color(ui.visuals().weak_text_color()));
-                    ui.label("◉");
+                    if ui
+                        .add(
+                            egui::Button::new(format!("◉  {}", self.profile()))
+                                .corner_radius(18)
+                                .min_size(Vec2::new(112.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        self.page = Page::Accounts;
+                    }
                 });
             });
             ui.separator();

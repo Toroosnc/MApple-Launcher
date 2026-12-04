@@ -1,11 +1,13 @@
 [package]
 name = "mapple-launcher"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
 directories = "6"
-eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 md-5 = "0.10"
 rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "async-std"] }
@@ -15,4 +17,13 @@ serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 sysinfo = { version = "0.33.1", default-features = false, features = ["system"] }
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

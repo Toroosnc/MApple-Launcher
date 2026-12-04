@@ -4,8 +4,8 @@ use image::GenericImageView;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    game::{minecraft_dir, prepare_fabric_profile},
-    modrinth::install_mod_project,
+    game::minecraft_dir,
+    modrinth::{install_mod_project, mod_project_supports},
     settings::valid_offline_username,
 };
 
@@ -64,7 +64,7 @@ pub(crate) fn upload_minecraft_skin(
 
 pub(crate) fn fetch_official_skin(access_token: &str) -> Result<Option<Vec<u8>>, String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("MAppleLauncher/0.1.0")
+        .user_agent("MAppleLauncher/0.1.1")
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
@@ -116,12 +116,15 @@ pub(crate) fn rimskin_selection(
 }
 
 pub(crate) fn prepare_offline_skin_runtime(
-    client: &reqwest::blocking::Client,
     version_id: &str,
     username: &str,
     game_dir: &std::path::Path,
-) -> Result<serde_json::Value, String> {
-    let profile = prepare_fabric_profile(client, version_id)?;
+) -> Result<(), String> {
+    for (project, name) in [("P7dR8mSH", "Fabric API"), ("3Ncia1Ot", "RimSkin")] {
+        if !mod_project_supports(project, version_id)? {
+            return Err(format!("{name} does not support Minecraft {version_id}."));
+        }
+    }
     install_mod_project("P7dR8mSH", version_id)
         .map_err(|error| format!("Could not install required Fabric API: {error}"))?;
     install_mod_project("3Ncia1Ot", version_id)
@@ -150,5 +153,30 @@ pub(crate) fn prepare_offline_skin_runtime(
             .map_err(|error| error.to_string())?,
     )
     .map_err(|error| format!("Could not configure the offline skin: {error}"))?;
-    Ok(profile)
+    Ok(())
+}
+
+pub(crate) fn remove_offline_skin_mods(
+    game_dir: &std::path::Path,
+    version_id: &str,
+) -> Result<(), String> {
+    let mods_dir = game_dir.join("mods");
+    if !mods_dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(mods_dir).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                (name.starts_with("fabric-api-") && !name.ends_with(&format!("+{version_id}.jar")))
+                    || (name.starts_with("rimskin-")
+                        && !name.ends_with(&format!("-{version_id}.jar")))
+            })
+        {
+            fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
 }

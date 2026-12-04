@@ -19,6 +19,7 @@ use crate::{
     settings::minecraft_data_directory,
     skins::offline_skin_path,
     skins::prepare_offline_skin_runtime,
+    skins::remove_offline_skin_mods,
 };
 
 pub(crate) fn minecraft_dir() -> Result<PathBuf, String> {
@@ -85,7 +86,7 @@ pub(crate) fn launch_minecraft(
         let _ = events.send(LaunchEvent::Progress(message));
     };
     let client = reqwest::blocking::Client::builder()
-        .user_agent("MAppleLauncher/0.1.0")
+        .user_agent("MAppleLauncher/0.1.1")
         .build()
         .map_err(|error| error.to_string())?;
     let game_dir = minecraft_dir()?;
@@ -96,38 +97,47 @@ pub(crate) fn launch_minecraft(
     let version = manifest["versions"]
         .as_array()
         .and_then(|versions| {
-            versions
-                .iter()
-                .find(|version| version["id"].as_str() == Some(version_id))
+            versions.iter().find(|version| {
+                if version_id == "latest release" {
+                    version["type"] == "release"
+                } else {
+                    version["id"].as_str() == Some(version_id)
+                }
+            })
         })
         .ok_or_else(|| {
             format!("Minecraft version {version_id} is no longer in Mojang's manifest.")
         })?;
+    let version_id = version["id"]
+        .as_str()
+        .ok_or("Mojang's version entry has no ID.")?
+        .to_owned();
     let version_url = version["url"]
         .as_str()
         .ok_or("Mojang's version entry has no metadata URL.")?;
     let metadata = fetch_json(&client, version_url)?;
     let fabric_profile = if use_fabric {
-        send(if use_offline_skin {
-            "Preparing Fabric and offline skin support…".into()
-        } else {
-            "Preparing Fabric Loader…".into()
-        });
+        send("Preparing Fabric Loader…".into());
+        let profile = prepare_fabric_profile(&client, &version_id)?;
+        remove_offline_skin_mods(&game_dir, &version_id)?;
         if use_offline_skin {
-            Some(prepare_offline_skin_runtime(
-                &client,
-                version_id,
-                &offline_username,
-                &game_dir,
-            )?)
+            match prepare_offline_skin_runtime(&version_id, &offline_username, &game_dir) {
+                Ok(()) => Some(profile),
+                Err(error) => {
+                    send(format!(
+                        "Offline skin is unavailable for Minecraft {version_id}; launching without skin support. {error}"
+                    ));
+                    Some(profile)
+                }
+            }
         } else {
-            Some(prepare_fabric_profile(&client, version_id)?)
+            Some(profile)
         }
     } else {
         None
     };
     drop(manifest);
-    let version_dir = game_dir.join("versions").join(version_id);
+    let version_dir = game_dir.join("versions").join(&version_id);
     fs::create_dir_all(&version_dir).map_err(|error| error.to_string())?;
     let metadata_path = version_dir.join(format!("{version_id}.json"));
     fs::write(
@@ -312,7 +322,7 @@ pub(crate) fn launch_minecraft(
             fabric_profile
                 .as_ref()
                 .and_then(|profile| profile["id"].as_str())
-                .unwrap_or(version_id),
+                .unwrap_or(&version_id),
         ),
         ("${game_directory}", game_dir_string.as_str()),
         ("${assets_root}", assets_root.as_str()),
@@ -736,7 +746,7 @@ pub(crate) fn download_assets(
     events: &Sender<LaunchEvent>,
 ) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("MAppleLauncher/0.1.0")
+        .user_agent("MAppleLauncher/0.1.1")
         .build()
         .map_err(|error| error.to_string())?;
     let queue = Arc::new(Mutex::new(assets.to_vec()));

@@ -1,2 +1,5 @@
 /target/
+node_modules/
+/ui/dist/
+/gen/schemas/
 AGENTS.md
