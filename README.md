@@ -42,20 +42,23 @@ GitHub Actions builds and tests the project on Windows, Ubuntu, and Arch Linux f
 
 ## Microsoft sign-in
 
-MApple uses Microsoft's device-code authentication, then Xbox Live/XSTS and the official Minecraft services to verify Java Edition ownership and fetch the player profile. To enable it, register an app for personal Microsoft accounts in the [Microsoft Entra portal](https://entra.microsoft.com/), enable **Allow public client flows**, and paste its Application (client) ID into **Accounts**. No client secret or password is requested. Access tokens stay in memory and you must sign in again after restarting MApple.
+Microsoft app registration is a one-time setup step, not a second sign-in method. In **Accounts**, choose **Set up Microsoft in browser**, create a public-client app for personal Microsoft accounts with public client flows enabled, then paste its Application (client) ID into MApple. The same button then becomes **Continue with Microsoft**, which uses Microsoft's device-code authentication and the official Xbox/Minecraft services to verify Java Edition ownership. No password or client secret is requested. Access tokens stay in memory and you must sign in again after restarting MApple.
 
 ## Features
 
 - Native desktop UI with dark, light, and system theme options.
-- Vanilla Minecraft Java Edition installation and launch from Mojang's official version metadata, with SHA-1 verified/cached game files and required assets.
+- Vanilla Minecraft Java Edition installation and launch from Mojang's official version metadata, with SHA-1 verified/cached game files and required assets. Fabric artifacts without an upstream checksum are reused with a local SHA-1 cache marker.
+- MApple closes automatically after Minecraft has started successfully, freeing launcher resources while the game runs.
 - Optional Microsoft sign-in with Minecraft ownership verification, or offline username profiles for single-player.
+- Signed-in users can choose a local PNG, select the Steve/Alex model, and upload it to their official Minecraft profile using the authenticated Minecraft skin service.
 - MApple keeps Minecraft files, mods, and offline skin previews in its own application data folder instead of the standard `.minecraft` directory.
-- Offline profile skin PNGs can be imported for the launcher avatar preview; vanilla Minecraft does not apply custom skins in offline mode.
+- Minecraft memory recommendations are based on detected system RAM and leave memory available for the operating system.
+- Offline profile skin PNGs appear in the launcher preview. When an offline profile with a skin is launched, MApple installs a compatible Fabric Loader and RimSkin, which applies the selected skin to the player model and first-person hand. Choose the skin in MApple; RimSkin only renders it in-game and is configured automatically, with no separate in-game import required. Online authentication is unchanged.
 - Version selection populated from Mojang's official version manifest.
-- Saved server entries, Java version detection, and configurable Minecraft heap memory (800 MB minimum; 2 GB recommended).
+- Saved server entries, Java version detection, and RAM-aware configurable Minecraft heap memory.
 - Modrinth mod search, compatible Fabric file downloads, required dependency downloads, SHA-512 verification, and a basic mods-folder manager.
 - Settings are stored in the user's application config directory.
 
 ## Not yet implemented
 
-Fabric installation, modpacks, server status/ping, connected multiplayer, and applying custom skins to the game are not implemented yet. You can play single-player offline with a local username; authenticated online play requires signing in with a Microsoft account that owns Minecraft Java Edition. First launch downloads the selected vanilla version and its assets to MApple's separate data folder (shown in Settings). A compatible Java runtime must already be installed; MApple checks the version required by the selected Minecraft release and reports a clear error if Java is missing or too old. The memory slider changes Minecraft's heap, not the launcher process's memory use; allocating only 800 MB can make recent Minecraft versions crash.
+Modpacks, server status/ping, and connected multiplayer are not implemented yet. Offline skin support automatically uses Fabric and RimSkin only for offline profiles with a selected skin; other profiles remain Vanilla. Signed-in skins are uploaded only when explicitly requested and require a Minecraft-owning Microsoft account. First launch downloads the selected game version and its assets to MApple's separate per-user data folder; later launches reuse verified cached files and fetch only missing or changed files. Settings are stored in the per-user configuration folder. Both paths are shown in Settings. A compatible Java runtime must already be installed; MApple checks the version required by the selected Minecraft release and reports a clear error if Java is missing or too old. Minecraft's recommended heap is calculated from detected system RAM and leaves at least 2 GB for the operating system and other apps where possible.
