@@ -116,4 +116,3 @@ Modpacks, server status/ping, and connected multiplayer are not implemented yet.
 ## Contributors
 
 - [Toroosnc](https://github.com/Toroosnc)
-- Afilin
