@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{Cursor, Read, Write},
     path::PathBuf,
-    process::{Child, Command, ExitStatus},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -68,6 +68,13 @@ pub(crate) fn prepare_fabric_profile(
             "https://meta.fabricmc.net/v2/versions/loader/{version_id}/{loader_version}/profile/json"
         ),
     )?;
+    if profile["mainClass"].as_str().is_none()
+        || profile["libraries"].as_array().is_none_or(Vec::is_empty)
+    {
+        return Err(format!(
+            "Fabric returned an incomplete launch profile for Minecraft {version_id}."
+        ));
+    }
     Ok(profile)
 }
 
@@ -217,30 +224,29 @@ pub(crate) fn launch_minecraft(
                 extract_natives(&path, &natives_dir)?;
             }
         }
-        if let Some(profile) = &fabric_profile {
-            for library in profile["libraries"].as_array().into_iter().flatten() {
-                if !library_allowed(library, os) {
-                    continue;
-                }
-                let coordinate = library["name"]
-                    .as_str()
-                    .ok_or("Fabric returned a library without a Maven coordinate.")?;
-                let path = fabric_library_path(coordinate)?;
-                let relative = path
-                    .strip_prefix(game_dir.join("libraries"))
-                    .map_err(|error| error.to_string())?;
-                let url = format!(
-                    "{}/{}",
-                    library["url"]
-                        .as_str()
-                        .ok_or("Fabric returned a library without a Maven repository.")?
-                        .trim_end_matches('/'),
-                    relative.to_string_lossy().replace('\\', "/")
-                );
-                downloaded_files |=
-                    download_verified(&client, &url, &path, library["sha1"].as_str())?;
-                classpath.push(path);
+    }
+    if let Some(profile) = &fabric_profile {
+        for library in profile["libraries"].as_array().into_iter().flatten() {
+            if !library_allowed(library, os) {
+                continue;
             }
+            let coordinate = library["name"]
+                .as_str()
+                .ok_or("Fabric returned a library without a Maven coordinate.")?;
+            let path = fabric_library_path(coordinate)?;
+            let relative = path
+                .strip_prefix(game_dir.join("libraries"))
+                .map_err(|error| error.to_string())?;
+            let url = format!(
+                "{}/{}",
+                library["url"]
+                    .as_str()
+                    .ok_or("Fabric returned a library without a Maven repository.")?
+                    .trim_end_matches('/'),
+                relative.to_string_lossy().replace('\\', "/")
+            );
+            downloaded_files |= download_verified(&client, &url, &path, library["sha1"].as_str())?;
+            classpath.push(path);
         }
     }
 
@@ -410,33 +416,74 @@ pub(crate) fn launch_minecraft(
         .as_u64()
         .unwrap_or(8);
     drop(metadata);
-    drop(classpath);
     drop(client);
     drop(account);
-    let java = if java_path.trim().is_empty() {
-        "java"
-    } else {
-        java_path.trim()
-    };
-    let java_output = Command::new(java)
-        .arg("-version")
-        .output()
-        .map_err(|error| format!("Java was not found ({java}): {error}. Install Java {required_java} or set its path in Settings."))?;
-    let java_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&java_output.stdout),
-        String::from_utf8_lossy(&java_output.stderr)
-    );
-    let installed_java = java_major_version(&java_text)
-        .ok_or_else(|| format!("Could not read the Java version from {java_text}"))?;
-    if installed_java < required_java {
+    let java_candidates = java_candidates(java_path);
+    let mut java = None;
+    let mut installed_java = None;
+    let mut java_error = None;
+    for candidate in &java_candidates {
+        match Command::new(candidate).arg("-version").output() {
+            Ok(output) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                if let Some(major) = java_major_version(&text) {
+                    if major >= required_java {
+                        java = Some(candidate.clone());
+                        installed_java = Some(major);
+                        break;
+                    }
+                    installed_java.get_or_insert(major);
+                    java.get_or_insert_with(|| candidate.clone());
+                }
+            }
+            Err(error) => java_error = Some(error),
+        }
+    }
+    let java = java.ok_or_else(|| {
+        if let Some(installed) = installed_java {
+            format!("Minecraft {version_id} needs Java {required_java} or newer; Java {installed} was found. Install a 64-bit Java {required_java} runtime or set its executable path in Settings → Java runtime.")
+        } else {
+            format!(
+                "Java {required_java} or newer was not found ({}). Install 64-bit Java {required_java}, restart MApple, or set the full executable path in Settings → Java runtime. Download Java: https://adoptium.net/temurin/releases/?version={required_java}.{}",
+                java_candidates.first().map_or_else(|| "java".into(), |path| path.display().to_string()),
+                java_error.map_or_else(String::new, |error| format!(" ({error})"))
+            )
+        }
+    })?;
+    if let Some(installed) = installed_java
+        && installed < required_java
+    {
         return Err(format!(
-            "Minecraft {version_id} needs Java {required_java} or newer; Java {installed_java} was found."
+            "Minecraft {version_id} needs Java {required_java} or newer; Java {installed} was found. Install a 64-bit Java {required_java} runtime or set its executable path in Settings → Java runtime."
         ));
     }
+    #[cfg(windows)]
+    if required_java >= 9 {
+        let launch_args = game_dir.join("minecraft-launch.args");
+        let contents = java_args
+            .iter()
+            .map(|argument| java_argfile_line(argument))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&launch_args, format!("{contents}\n")).map_err(|error| {
+            format!("Could not prepare Minecraft's launch argument file: {error}")
+        })?;
+        java_args = vec![format!("@{}", launch_args.to_string_lossy())];
+    }
     send(format!("Starting Minecraft {version_id}…"));
-    let mut command = Command::new(java);
+    let mut command = Command::new(&java);
     command.args(java_args).current_dir(&game_dir);
+    let launch_log = game_dir.join("logs/launcher-java.log");
+    fs::create_dir_all(launch_log.parent().unwrap()).map_err(|error| error.to_string())?;
+    let stdout = fs::File::create(&launch_log).map_err(|error| error.to_string())?;
+    let stderr = stdout.try_clone().map_err(|error| error.to_string())?;
+    command
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -444,8 +491,58 @@ pub(crate) fn launch_minecraft(
     }
     let child = command
         .spawn()
-        .map_err(|error| format!("Could not start Java ({java}): {error}"))?;
+        .map_err(|error| format!("Could not start Java ({}): {error}", java.display()))?;
     Ok(child)
+}
+
+pub(crate) fn java_argfile_line(argument: &str) -> String {
+    format!(
+        "\"{}\"",
+        argument
+            .replace('"', "\\\"")
+            .replace('\r', "")
+            .replace('\n', " ")
+    )
+}
+
+fn java_candidates(configured: &str) -> Vec<PathBuf> {
+    if !configured.trim().is_empty() {
+        return vec![PathBuf::from(configured.trim())];
+    }
+    #[cfg(windows)]
+    let mut candidates = vec![PathBuf::from("java")];
+    #[cfg(not(windows))]
+    let candidates = vec![PathBuf::from("java")];
+    #[cfg(windows)]
+    {
+        if let Some(home) = std::env::var_os("JAVA_HOME") {
+            candidates.push(PathBuf::from(home).join("bin/java.exe"));
+        }
+        for root in std::env::var_os("ProgramFiles")
+            .into_iter()
+            .map(PathBuf::from)
+        {
+            for vendor in [
+                "Eclipse Adoptium",
+                "Java",
+                "Microsoft",
+                "Amazon Corretto",
+                "Zulu",
+                "BellSoft",
+            ] {
+                if let Ok(entries) = fs::read_dir(root.join(vendor)) {
+                    let mut paths = entries
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.path().join("bin/java.exe"))
+                        .filter(|path| path.is_file())
+                        .collect::<Vec<_>>();
+                    paths.sort_unstable_by(|a, b| b.cmp(a));
+                    candidates.extend(paths);
+                }
+            }
+        }
+    }
+    candidates
 }
 
 pub(crate) fn game_exit_message(game_dir: Result<PathBuf, String>, exit: ExitStatus) -> String {
@@ -489,6 +586,54 @@ pub(crate) fn game_exit_message(game_dir: Result<PathBuf, String>, exit: ExitSta
                 .map_or_else(|| "unknown".into(), |code| code.to_string())
         )
     }
+}
+
+pub(crate) fn game_start_failure_message(
+    game_dir: Result<PathBuf, String>,
+    exit: ExitStatus,
+) -> String {
+    let code = exit
+        .code()
+        .map_or_else(|| "unknown".into(), |code| code.to_string());
+    let Ok(game_dir) = game_dir else {
+        return format!(
+            "Minecraft exited before startup completed (exit code {code}). Could not locate its game folder."
+        );
+    };
+    let details = ["logs/latest.log", "logs/launcher-java.log"]
+        .into_iter()
+        .filter_map(|path| {
+            fs::read_to_string(game_dir.join(path))
+                .ok()
+                .map(|contents| {
+                    contents
+                        .lines()
+                        .filter(|line| {
+                            let line = line.to_ascii_lowercase();
+                            ["error", "exception", "failed", "fatal", "unsatisfiedlink"]
+                                .iter()
+                                .any(|needle| line.contains(needle))
+                        })
+                        .rev()
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .map(str::to_owned)
+                        .reduce(|summary, line| format!("{summary} | {line}"))
+                        .unwrap_or_else(|| format!("See {}", game_dir.join(path).display()))
+                })
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    format!(
+        "Minecraft exited before startup completed (exit code {code}). {}",
+        if details.is_empty() {
+            format!("See {}", game_dir.join("logs/launcher-java.log").display())
+        } else {
+            details
+        }
+    )
 }
 
 pub(crate) fn java_major_version(output: &str) -> Option<u64> {

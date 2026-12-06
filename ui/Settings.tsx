@@ -1,5 +1,6 @@
 import { motion } from "framer-motion";
-import { Check, Folder, HardDrive, MemoryStick, Monitor, Save, Terminal } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { Check, Download, Folder, HardDrive, MemoryStick, Monitor, Save, Terminal } from "lucide-react";
 import type { CSSProperties } from "react";
 import type { LauncherState } from "./types";
 
@@ -12,14 +13,18 @@ interface Props {
   value: SettingsValue;
   onChange: (value: SettingsValue) => void;
   onSave: () => void;
+  onError: (message: string) => void;
   saving: boolean;
   saved: boolean;
 }
 
-export default function Settings({ value, onChange, onSave, saving, saved }: Props) {
+export default function Settings({ value, onChange, onSave, onError, saving, saved }: Props) {
   const totalGb = value.total_ram_mb / 1024;
   const safePercent = Math.min(100, (value.maximum_memory_mb / value.total_ram_mb) * 100);
   const allocatedPercent = Math.min(100, (value.memory_mb / value.total_ram_mb) * 100);
+  const isWindows = navigator.userAgent.includes("Windows");
+  const javaOs = isWindows ? "windows" : navigator.userAgent.includes("Mac") ? "mac" : "linux";
+  const javaDownloadUrl = `https://adoptium.net/temurin/releases/?version=25&os=${javaOs}&arch=x64&package=jdk`;
 
   return (
     <div className="mx-auto max-w-3xl">
@@ -101,14 +106,21 @@ export default function Settings({ value, onChange, onSave, saving, saved }: Pro
         <div className="settings-heading"><Terminal size={16} /> Java runtime</div>
         <div className="settings-row block">
           <label htmlFor="java-path" className="text-sm font-medium text-slate-200">Java executable path</label>
-          <p className="mb-3 mt-1 text-xs text-slate-500">Leave blank to use Java from your system PATH.</p>
+          <p className="mb-3 mt-1 text-xs text-slate-500">Minecraft 26.x needs Java 25 or newer; older releases may need a different version. Leave blank to use Java from PATH, or enter its full executable path.</p>
           <input
             id="java-path"
             value={value.java_path}
             onChange={(event) => onChange({ ...value, java_path: event.target.value })}
-            placeholder="/Library/Java/JavaVirtualMachines/…/bin/java"
+            placeholder={isWindows ? "C:\\Program Files\\Eclipse Adoptium\\jdk-25…\\bin\\java.exe" : "/path/to/java"}
             className="field-input w-full"
           />
+          <button
+            type="button"
+            onClick={() => void openUrl(javaDownloadUrl).catch((error) => onError(String(error)))}
+            className="secondary-button mt-3"
+          >
+            <Download size={14} /> Download Java 25
+          </button>
         </div>
       </div>
 

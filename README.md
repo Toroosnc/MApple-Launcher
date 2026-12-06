@@ -49,6 +49,10 @@ npm run build:windows
 
 The cross-built executable is `target/x86_64-pc-windows-msvc/release/mapple-launcher.exe`. `cargo-xwin` downloads the Windows SDK on the first build. This command builds the `.exe` without an installer.
 
+Minecraft also needs a Java runtime. Minecraft 26.x requires 64-bit Java 25 or newer; install [Eclipse Temurin 25 for Windows x64](https://adoptium.net/temurin/releases/?version=25&os=windows&arch=x64&package=jdk) before launching the game. Restart MApple after installing Java, or set the full path to `java.exe` under **Settings → Java runtime**. The launcher checks common Java install folders automatically.
+
+On Windows, MApple passes all JVM, classpath, main-class, and game arguments through one Java argument file to avoid the Windows command-line length limit (Java 9+).
+
 ### Ubuntu
 
 Install the native GUI build dependencies, Node.js, and Rust:

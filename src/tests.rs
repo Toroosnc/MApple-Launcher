@@ -239,6 +239,14 @@ fn existing_settings_default_to_the_classic_skin_model() {
 }
 
 #[test]
+fn java_argfile_formats_windows_paths_with_spaces() {
+    assert_eq!(
+        java_argfile_line(r"C:\Program Files\Java\lib\client.jar"),
+        r#""C:\Program Files\Java\lib\client.jar""#
+    );
+}
+
+#[test]
 fn app_icon_is_a_complete_rgba_image() {
     let icon = window_icon();
     assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
