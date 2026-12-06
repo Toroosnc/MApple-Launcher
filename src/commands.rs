@@ -3,6 +3,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
+    time::{Duration, Instant},
 };
 
 use directories::ProjectDirs;
@@ -12,7 +13,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::{
     auth::microsoft_login,
-    game::{launch_minecraft, minecraft_dir},
+    game::{game_start_failure_message, launch_minecraft, minecraft_dir},
     models::{AuthEvent, LaunchEvent, LaunchMode, MinecraftAccount, Settings, Theme},
     settings::{detected_ram_mb, maximum_memory_mb, valid_offline_username},
     skins::{fetch_official_skin, offline_skin_path, upload_minecraft_skin},
@@ -461,7 +462,31 @@ pub(crate) fn launch_game(app: AppHandle, auth: State<'_, AuthState>) -> Result<
         match launch_minecraft(
             &version, memory_mb, &java_path, username, account, use_fabric, &sender,
         ) {
-            Ok(_child) => {
+            Ok(mut child) => {
+                let _ = app.emit("launcher-progress", "Waiting for Minecraft to initialize…");
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(exit)) => {
+                            drop(sender);
+                            let _ = app.emit(
+                                "launcher-error",
+                                game_start_failure_message(minecraft_dir(), exit),
+                            );
+                            return;
+                        }
+                        Ok(None) if Instant::now() >= deadline => break,
+                        Ok(None) => thread::sleep(Duration::from_millis(200)),
+                        Err(error) => {
+                            drop(sender);
+                            let _ = app.emit(
+                                "launcher-error",
+                                format!("Could not monitor Minecraft startup: {error}"),
+                            );
+                            return;
+                        }
+                    }
+                }
                 drop(sender);
                 let _ = app.emit("launcher-started", ());
                 app.exit(0);

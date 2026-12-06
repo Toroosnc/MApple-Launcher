@@ -150,7 +150,7 @@ export default function App() {
       <Home username={launcher.username} version={launcher.version} launchMode={launcher.launch_mode} memoryMb={launcher.memory_mb} status={status} starting={starting} onPlay={play} onNavigate={navigate} />
     );
     if (page === "Settings") return (
-      <Settings value={launcher} onChange={updateSettings} onSave={saveSettings} saving={saving} saved={saved} />
+      <Settings value={launcher} onChange={updateSettings} onSave={saveSettings} onError={reportError} saving={saving} saved={saved} />
     );
     if (page === "Versions") return (
       <Versions
