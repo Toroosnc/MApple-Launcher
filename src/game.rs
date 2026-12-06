@@ -68,8 +68,12 @@ pub(crate) fn prepare_fabric_profile(
             "https://meta.fabricmc.net/v2/versions/loader/{version_id}/{loader_version}/profile/json"
         ),
     )?;
-    if profile["mainClass"].as_str().is_none()
-        || profile["libraries"].as_array().is_none_or(Vec::is_empty)
+    if !profile["mainClass"]
+        .as_str()
+        .is_some_and(|main_class| main_class.starts_with("net.fabricmc.loader"))
+        || !profile["libraries"]
+            .as_array()
+            .is_some_and(|libraries| !libraries.is_empty())
     {
         return Err(format!(
             "Fabric returned an incomplete launch profile for Minecraft {version_id}."
@@ -183,48 +187,7 @@ pub(crate) fn launch_minecraft(
         "32"
     };
     let mut classpath = Vec::new();
-    for library in metadata["libraries"].as_array().into_iter().flatten() {
-        if !library_allowed(library, os) {
-            continue;
-        }
-        if let Some(artifact) = library["downloads"]["artifact"].as_object() {
-            let relative = artifact["path"]
-                .as_str()
-                .ok_or("A Minecraft library has no artifact path.")?;
-            let path = safe_child(&libraries_dir, relative)?;
-            downloaded_files |= download_verified(
-                &client,
-                artifact["url"]
-                    .as_str()
-                    .ok_or("A Minecraft library has no download URL.")?,
-                &path,
-                artifact["sha1"].as_str(),
-            )?;
-            if is_native_library(library) {
-                extract_natives(&path, &natives_dir)?;
-            } else {
-                classpath.push(path);
-            }
-        }
-        if let Some(native_key) = library["natives"][os].as_str() {
-            let native_key = native_key.replace("${arch}", arch);
-            if let Some(native) = library["downloads"]["classifiers"][&native_key].as_object() {
-                let relative = native["path"]
-                    .as_str()
-                    .ok_or("A Minecraft native library has no path.")?;
-                let path = safe_child(&libraries_dir, relative)?;
-                downloaded_files |= download_verified(
-                    &client,
-                    native["url"]
-                        .as_str()
-                        .ok_or("A Minecraft native library has no URL.")?,
-                    &path,
-                    native["sha1"].as_str(),
-                )?;
-                extract_natives(&path, &natives_dir)?;
-            }
-        }
-    }
+    let mut seen_classpath = HashSet::new();
     if let Some(profile) = &fabric_profile {
         for library in profile["libraries"].as_array().into_iter().flatten() {
             if !library_allowed(library, os) {
@@ -246,10 +209,55 @@ pub(crate) fn launch_minecraft(
                 relative.to_string_lossy().replace('\\', "/")
             );
             downloaded_files |= download_verified(&client, &url, &path, library["sha1"].as_str())?;
-            classpath.push(path);
+            if seen_classpath.insert(path.clone()) {
+                classpath.push(path);
+            }
         }
     }
-
+    for library in metadata["libraries"].as_array().into_iter().flatten() {
+        if !library_allowed(library, os) {
+            continue;
+        }
+        if let Some(artifact) = library["downloads"]["artifact"].as_object() {
+            let relative = artifact["path"]
+                .as_str()
+                .ok_or("A Minecraft library has no artifact path.")?;
+            let path = safe_child(&libraries_dir, relative)?;
+            downloaded_files |= download_verified(
+                &client,
+                artifact["url"]
+                    .as_str()
+                    .ok_or("A Minecraft library has no download URL.")?,
+                &path,
+                artifact["sha1"].as_str(),
+            )?;
+            if is_native_library(library) {
+                extract_natives(&path, &natives_dir)?;
+            } else {
+                if seen_classpath.insert(path.clone()) {
+                    classpath.push(path);
+                }
+            }
+        }
+        if let Some(native_key) = library["natives"][os].as_str() {
+            let native_key = native_key.replace("${arch}", arch);
+            if let Some(native) = library["downloads"]["classifiers"][&native_key].as_object() {
+                let relative = native["path"]
+                    .as_str()
+                    .ok_or("A Minecraft native library has no path.")?;
+                let path = safe_child(&libraries_dir, relative)?;
+                downloaded_files |= download_verified(
+                    &client,
+                    native["url"]
+                        .as_str()
+                        .ok_or("A Minecraft native library has no URL.")?,
+                    &path,
+                    native["sha1"].as_str(),
+                )?;
+                extract_natives(&path, &natives_dir)?;
+            }
+        }
+    }
     if downloaded_files {
         send("Downloaded required Minecraft files.".into());
     }
@@ -297,6 +305,9 @@ pub(crate) fn launch_minecraft(
         } else {
             ":"
         });
+    if let Some(profile) = &fabric_profile {
+        verify_fabric_main_class(profile, &classpath)?;
+    }
     let game_dir_string = game_dir.to_string_lossy().into_owned();
     let assets_root = game_dir.join("assets").to_string_lossy().into_owned();
     let natives_directory = natives_dir.to_string_lossy().into_owned();
@@ -366,8 +377,6 @@ pub(crate) fn launch_minecraft(
         "-Xms256M".to_owned(),
         format!("-Xmx{memory_mb}M"),
         format!("-Djava.library.path={}", natives_dir.display()),
-        "-cp".into(),
-        classpath.clone(),
     ];
     if let Some(args) = metadata["arguments"]["jvm"].as_array() {
         java_args.extend(expand_arguments(args, os, &replacements));
@@ -378,6 +387,7 @@ pub(crate) fn launch_minecraft(
     {
         java_args.extend(expand_arguments(args, os, &replacements));
     }
+    replace_classpath_argument(&mut java_args, &classpath);
     let library_path_separator = if cfg!(target_os = "windows") {
         ";"
     } else {
@@ -409,8 +419,9 @@ pub(crate) fn launch_minecraft(
         .as_ref()
         .and_then(|profile| profile["mainClass"].as_str())
         .or_else(|| metadata["mainClass"].as_str())
-        .ok_or("Mojang's version metadata has no main class.")?;
-    java_args.push(main_class.to_owned());
+        .ok_or("Mojang's version metadata has no main class.")?
+        .to_owned();
+    java_args.push(main_class.clone());
     java_args.extend(game_args);
     let required_java = metadata["javaVersion"]["majorVersion"]
         .as_u64()
@@ -479,7 +490,20 @@ pub(crate) fn launch_minecraft(
     command.args(java_args).current_dir(&game_dir);
     let launch_log = game_dir.join("logs/launcher-java.log");
     fs::create_dir_all(launch_log.parent().unwrap()).map_err(|error| error.to_string())?;
-    let stdout = fs::File::create(&launch_log).map_err(|error| error.to_string())?;
+    let mut stdout = fs::File::create(&launch_log).map_err(|error| error.to_string())?;
+    writeln!(
+        stdout,
+        "MApple launch: mainClass={main_class}\nClasspath:\n{}",
+        classpath.replace(
+            if cfg!(target_os = "windows") {
+                ";"
+            } else {
+                ":"
+            },
+            "\n"
+        )
+    )
+    .map_err(|error| error.to_string())?;
     let stderr = stdout.try_clone().map_err(|error| error.to_string())?;
     command
         .stdout(Stdio::from(stdout))
@@ -499,10 +523,70 @@ pub(crate) fn java_argfile_line(argument: &str) -> String {
     format!(
         "\"{}\"",
         argument
+            .replace('\\', "\\\\")
             .replace('"', "\\\"")
             .replace('\r', "")
             .replace('\n', " ")
     )
+}
+
+pub(crate) fn replace_classpath_argument(arguments: &mut Vec<String>, classpath: &str) {
+    let mut index = 0;
+    while index < arguments.len() {
+        if matches!(
+            arguments[index].as_str(),
+            "-cp" | "-classpath" | "--class-path"
+        ) {
+            arguments.remove(index);
+            if index < arguments.len() {
+                arguments.remove(index);
+            }
+        } else {
+            index += 1;
+        }
+    }
+    arguments.extend(["-cp".into(), classpath.into()]);
+}
+
+fn verify_fabric_main_class(profile: &serde_json::Value, classpath: &str) -> Result<(), String> {
+    let main_class = profile["mainClass"]
+        .as_str()
+        .ok_or("Fabric returned a launch profile without a main class.")?;
+    let class_file = format!("{}.class", main_class.replace('.', "/"));
+    let loader = profile["libraries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|library| {
+            library["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("net.fabricmc:fabric-loader:"))
+        })
+        .and_then(|library| library["name"].as_str())
+        .ok_or("Fabric's launch profile has no fabric-loader library.")?;
+    let loader_path = fabric_library_path(loader)?;
+    if !classpath
+        .split(if cfg!(target_os = "windows") {
+            ';'
+        } else {
+            ':'
+        })
+        .any(|path| PathBuf::from(path) == loader_path)
+    {
+        return Err("Fabric's loader is missing from Minecraft's classpath.".into());
+    }
+    let file = fs::File::open(&loader_path).map_err(|error| {
+        format!(
+            "Could not open Fabric's loader library {}: {error}",
+            loader_path.display()
+        )
+    })?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("Fabric's loader library is invalid: {error}"))?;
+    archive.by_name(&class_file).map_err(|error| {
+        format!("Fabric's loader library does not contain {class_file}: {error}")
+    })?;
+    Ok(())
 }
 
 fn java_candidates(configured: &str) -> Vec<PathBuf> {

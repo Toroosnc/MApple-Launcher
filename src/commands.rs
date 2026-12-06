@@ -463,7 +463,8 @@ pub(crate) fn launch_game(app: AppHandle, auth: State<'_, AuthState>) -> Result<
             &version, memory_mb, &java_path, username, account, use_fabric, &sender,
         ) {
             Ok(mut child) => {
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let _ = app.emit("launcher-progress", "Waiting for Minecraft to initialize…");
+                let deadline = Instant::now() + Duration::from_secs(60);
                 loop {
                     match child.try_wait() {
                         Ok(Some(exit)) => {

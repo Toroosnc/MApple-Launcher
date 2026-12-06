@@ -242,8 +242,25 @@ fn existing_settings_default_to_the_classic_skin_model() {
 fn java_argfile_formats_windows_paths_with_spaces() {
     assert_eq!(
         java_argfile_line(r"C:\Program Files\Java\lib\client.jar"),
-        r#""C:\Program Files\Java\lib\client.jar""#
+        r#""C:\\Program Files\\Java\\lib\\client.jar""#
     );
+}
+
+#[test]
+fn launch_arguments_include_only_one_classpath_option() {
+    let mut existing = vec!["-cp".into(), "metadata-classpath".into()];
+    replace_classpath_argument(&mut existing, "generated-classpath");
+    assert_eq!(existing, ["-cp", "generated-classpath"]);
+
+    let mut duplicate = vec![
+        "-cp".into(),
+        "first".into(),
+        "-Xmx4G".into(),
+        "--class-path".into(),
+        "second".into(),
+    ];
+    replace_classpath_argument(&mut duplicate, "generated-classpath");
+    assert_eq!(duplicate, ["-Xmx4G", "-cp", "generated-classpath"]);
 }
 
 #[test]
