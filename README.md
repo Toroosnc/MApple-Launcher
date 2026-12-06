@@ -112,3 +112,8 @@ The UI calls the existing Rust launcher logic through Tauri commands in `src/com
 ## Not yet implemented
 
 Modpacks, server status/ping, and connected multiplayer are not implemented yet. Choose Vanilla to launch without Fabric or Fabric to launch with Fabric Loader and installed compatible mods. Offline profile skins are displayed in-game only in Fabric mode; with a selected offline skin, MApple sets up Fabric API and RimSkin automatically. Signed-in skins are uploaded only when explicitly requested and require a Minecraft-owning Microsoft account. First launch downloads the selected game version and its assets to MApple's separate per-user data folder; later launches reuse verified cached files and fetch only missing or changed files. Settings are stored in the per-user configuration folder. Both paths are shown in Settings. A compatible Java runtime must already be installed; MApple checks the version required by the selected Minecraft release and reports a clear error if Java is missing or too old. Minecraft's recommended heap is calculated from detected system RAM and leaves at least 2 GB for the operating system and other apps where possible.
+
+## Contributors
+
+- [Toroosnc](https://github.com/Toroosnc)
+- Afilin
