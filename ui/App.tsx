@@ -2,16 +2,17 @@ import { AnimatePresence, motion } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { AlertCircle, Boxes, Compass, Layers3, LoaderCircle, Search, X } from "lucide-react";
+import { AlertCircle, Boxes, Compass, Layers3, LoaderCircle, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import Accounts from "./Accounts";
 import Home from "./Home";
+import Mods from "./Mods";
 import Settings from "./Settings";
 import Sidebar from "./Sidebar";
 import Versions from "./Versions";
 import type { LauncherState, Page } from "./types";
 
-const pageIcons = { Versions: Layers3, Mods: Search, Modpacks: Boxes, Servers: Compass };
+const pageIcons = { Versions: Layers3, Modpacks: Boxes, Servers: Compass };
 
 export default function App() {
   const [page, setPage] = useState<Page>("Home");
@@ -164,6 +165,7 @@ export default function App() {
         }}
       />
     );
+    if (page === "Mods") return <Mods onError={reportError} />;
     if (page === "Accounts") return (
       <Accounts
         state={launcher}

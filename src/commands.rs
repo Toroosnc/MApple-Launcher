@@ -11,10 +11,13 @@ use image::GenericImageView;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
+const NETWORK_RETRIES: usize = 3;
+
 use crate::{
     auth::microsoft_login,
     game::{game_start_failure_message, launch_minecraft, minecraft_dir},
     models::{AuthEvent, LaunchEvent, LaunchMode, MinecraftAccount, Settings, Theme},
+    modrinth::{InstalledMod, delete_mod, installed_mods, set_mod_enabled},
     settings::{detected_ram_mb, maximum_memory_mb, valid_offline_username},
     skins::{fetch_official_skin, offline_skin_path, upload_minecraft_skin},
 };
@@ -78,25 +81,59 @@ fn write_settings(settings: &Settings) -> Result<(), String> {
 static RELEASE_VERSIONS: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
 static FABRIC_VERSIONS: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
 
+async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(45))
+        .build()
+        .map_err(|error| error.to_string())?;
+    for attempt in 0..NETWORK_RETRIES {
+        let response = match client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, "MAppleLauncher/0.1.1")
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => response,
+            Ok(response)
+                if attempt + 1 < NETWORK_RETRIES
+                    && (response.status().is_server_error()
+                        || response.status().as_u16() == 429) =>
+            {
+                tokio::time::sleep(Duration::from_secs((attempt + 1) as u64)).await;
+                continue;
+            }
+            Ok(response) => {
+                return Err(format!("Server {url} returned HTTP {}.", response.status()));
+            }
+            Err(error)
+                if attempt + 1 < NETWORK_RETRIES
+                    && (error.is_timeout() || error.is_connect() || error.is_request()) =>
+            {
+                tokio::time::sleep(Duration::from_secs((attempt + 1) as u64)).await;
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Could not connect to {url}: {error:#}. Check this computer's proxy, VPN, and system certificates."
+                ));
+            }
+        };
+        return response
+            .json()
+            .await
+            .map_err(|error| format!("Could not read the response from {url}: {error:#}"));
+    }
+    unreachable!()
+}
+
 async fn release_versions() -> Result<Vec<String>, String> {
     let cache = RELEASE_VERSIONS.get_or_init(|| Mutex::new(None));
     if let Some(versions) = cache.lock().map_err(|error| error.to_string())?.clone() {
         return Ok(versions);
     }
-    let manifest = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|error| error.to_string())?
-        .get("https://launchermeta.mojang.com/mc/game/version_manifest_v2.json")
-        .header(reqwest::header::USER_AGENT, "MAppleLauncher/0.1.1")
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| error.to_string())?;
-    let manifest = manifest
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|error| error.to_string())?;
+    let manifest: serde_json::Value =
+        fetch_json("https://launchermeta.mojang.com/mc/game/version_manifest_v2.json").await?;
     let versions: Vec<String> = manifest["versions"]
         .as_array()
         .into_iter()
@@ -113,19 +150,9 @@ async fn fabric_versions() -> Result<Vec<String>, String> {
     if let Some(versions) = cache.lock().map_err(|error| error.to_string())?.clone() {
         return Ok(versions);
     }
-    let versions = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|error| error.to_string())?
-        .get("https://meta.fabricmc.net/v2/versions/game")
-        .header(reqwest::header::USER_AGENT, "MAppleLauncher/0.1.1")
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| error.to_string())?
-        .json::<Vec<serde_json::Value>>()
-        .await
-        .map_err(|error| error.to_string())?
+    let versions: Vec<serde_json::Value> =
+        fetch_json("https://meta.fabricmc.net/v2/versions/game").await?;
+    let versions = versions
         .into_iter()
         .filter_map(|entry| entry["version"].as_str().map(str::to_owned))
         .collect::<Vec<_>>();
@@ -219,6 +246,28 @@ pub(crate) async fn get_release_versions() -> Result<Vec<String>, String> {
 #[tauri::command]
 pub(crate) async fn get_fabric_versions() -> Result<Vec<String>, String> {
     fabric_versions().await
+}
+
+#[tauri::command]
+pub(crate) fn get_installed_mods() -> Result<Vec<InstalledMod>, String> {
+    installed_mods()
+}
+
+#[tauri::command]
+pub(crate) fn set_installed_mod_enabled(filename: String, enabled: bool) -> Result<(), String> {
+    set_mod_enabled(&filename, enabled)
+}
+
+#[tauri::command]
+pub(crate) fn delete_installed_mod(filename: String) -> Result<(), String> {
+    delete_mod(&filename)
+}
+
+#[tauri::command]
+pub(crate) fn get_mods_directory() -> Result<String, String> {
+    let path = minecraft_dir()?.join("mods");
+    fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+    Ok(path.display().to_string())
 }
 
 #[tauri::command]

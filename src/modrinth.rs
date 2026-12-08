@@ -1,29 +1,215 @@
-use std::{collections::HashSet, fs};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
+use serde::Serialize;
 use sha2::{Digest, Sha512};
 
 use crate::game::minecraft_dir;
 
-pub(crate) fn installed_mod_files() -> Result<Vec<String>, String> {
-    let path = minecraft_dir()?.join("mods");
-    if !path.exists() {
+#[derive(Serialize)]
+pub(crate) struct InstalledMod {
+    filename: String,
+    name: String,
+    id: Option<String>,
+    version: Option<String>,
+    description: Option<String>,
+    icon: Option<Vec<u8>>,
+    enabled: bool,
+}
+
+fn is_mod_file(path: &Path) -> bool {
+    path.is_file()
+        && (path.extension().is_some_and(|ext| ext == "jar")
+            || path.to_string_lossy().ends_with(".jar.disabled"))
+}
+
+fn read_mod_metadata(path: &Path) -> (Option<serde_json::Value>, Option<Vec<u8>>) {
+    let Ok(file) = fs::File::open(path) else {
+        return (None, None);
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return (None, None);
+    };
+    let metadata: Option<serde_json::Value> =
+        archive.by_name("fabric.mod.json").ok().and_then(|entry| {
+            let mut bytes = Vec::new();
+            entry.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        });
+    let icon_path = metadata
+        .as_ref()
+        .and_then(|metadata| {
+            metadata["icon"].as_str().or_else(|| {
+                ["128", "64", "32", "16"]
+                    .iter()
+                    .find_map(|size| metadata["icon"][size].as_str())
+            })
+        })
+        .map(str::to_owned);
+    let icon = icon_path.and_then(|icon_path| {
+        let entry = archive.by_name(&icon_path).ok()?;
+        if entry.size() > 64 * 1024 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        entry.take(64 * 1024).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    });
+    (metadata, icon)
+}
+
+pub(crate) fn installed_mods() -> Result<Vec<InstalledMod>, String> {
+    installed_mods_in(&minecraft_dir()?.join("mods"))
+}
+
+fn installed_mods_in(directory: &Path) -> Result<Vec<InstalledMod>, String> {
+    if !directory.exists() {
         return Ok(vec![]);
     }
-    let entries = fs::read_dir(path)
+    let mut mods = fs::read_dir(directory)
         .map_err(|error| error.to_string())?
         .map(|entry| entry.map_err(|error| error.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut files = entries
+        .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .filter_map(|entry| {
             let path = entry.path();
-            (path.is_file() && path.extension().is_some_and(|ext| ext == "jar"))
-                .then(|| path.file_name()?.to_str().map(str::to_owned))
-                .flatten()
+            is_mod_file(&path).then_some(path)
         })
-        .collect::<Vec<_>>();
-    files.sort_unstable();
-    Ok(files)
+        .map(|path| {
+            let filename = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| format!("Mod filename is not valid UTF-8: {}", path.display()))?
+                .to_owned();
+            let enabled = filename.ends_with(".jar");
+            let fallback = filename
+                .strip_suffix(".disabled")
+                .unwrap_or(&filename)
+                .strip_suffix(".jar")
+                .unwrap_or(&filename)
+                .to_owned();
+            let (metadata, icon) = read_mod_metadata(&path);
+            Ok(InstalledMod {
+                name: metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata["name"].as_str())
+                    .unwrap_or(&fallback)
+                    .to_owned(),
+                id: metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata["id"].as_str())
+                    .map(str::to_owned),
+                version: metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata["version"].as_str())
+                    .map(str::to_owned),
+                description: metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata["description"].as_str())
+                    .map(str::to_owned),
+                filename,
+                icon,
+                enabled,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    mods.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+    Ok(mods)
+}
+
+pub(crate) fn installed_mod_files() -> Result<Vec<String>, String> {
+    Ok(installed_mods()?
+        .into_iter()
+        .map(|installed_mod| installed_mod.filename)
+        .collect())
+}
+
+fn mod_path(filename: &str) -> Result<PathBuf, String> {
+    let path = Path::new(filename);
+    if path.file_name().and_then(|name| name.to_str()) != Some(filename)
+        || !(filename.ends_with(".jar") || filename.ends_with(".jar.disabled"))
+    {
+        return Err("Invalid mod filename.".into());
+    }
+    let path = minecraft_dir()?.join("mods").join(filename);
+    if !is_mod_file(&path) {
+        return Err(format!("Mod file {filename} was not found."));
+    }
+    Ok(path)
+}
+
+pub(crate) fn set_mod_enabled(filename: &str, enabled: bool) -> Result<(), String> {
+    let path = mod_path(filename)?;
+    if enabled == filename.ends_with(".jar") {
+        return Ok(());
+    }
+    let target = if enabled {
+        path.with_file_name(filename.strip_suffix(".disabled").unwrap_or(filename))
+    } else {
+        path.with_file_name(format!("{filename}.disabled"))
+    };
+    fs::rename(path, target).map_err(|error| format!("Could not update {filename}: {error}"))
+}
+
+pub(crate) fn delete_mod(filename: &str) -> Result<(), String> {
+    let path = mod_path(filename)?;
+    fs::remove_file(path).map_err(|error| format!("Could not delete {filename}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Write, time::SystemTime};
+
+    #[test]
+    fn installed_mods_include_disabled_files_and_fabric_metadata() {
+        let directory = std::env::temp_dir().join(format!(
+            "mapple-installed-mods-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let mut archive =
+            zip::ZipWriter::new(fs::File::create(directory.join("test.jar")).unwrap());
+        archive
+            .start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive
+            .write_all(br#"{"id":"testmod","name":"Test Mod","version":"1.2.3","description":"Example","icon":{"64":"icon.png"}}"#)
+            .unwrap();
+        archive
+            .start_file("icon.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(b"icon").unwrap();
+        archive.finish().unwrap();
+        fs::write(directory.join("plain.jar.disabled"), b"not a zip").unwrap();
+
+        let mods = installed_mods_in(&directory).unwrap();
+        assert_eq!(mods.len(), 2);
+        let metadata_mod = mods
+            .iter()
+            .find(|mod_file| mod_file.name == "Test Mod")
+            .unwrap();
+        assert_eq!(metadata_mod.id.as_deref(), Some("testmod"));
+        assert_eq!(metadata_mod.version.as_deref(), Some("1.2.3"));
+        assert_eq!(metadata_mod.description.as_deref(), Some("Example"));
+        assert_eq!(metadata_mod.icon.as_deref(), Some(b"icon".as_slice()));
+        assert!(metadata_mod.enabled);
+        let fallback_mod = mods
+            .iter()
+            .find(|mod_file| mod_file.filename == "plain.jar.disabled")
+            .unwrap();
+        assert_eq!(fallback_mod.name, "plain");
+        assert!(!fallback_mod.enabled);
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 pub(crate) fn mod_project_supports(project_id: &str, game_version: &str) -> Result<bool, String> {
