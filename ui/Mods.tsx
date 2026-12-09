@@ -11,6 +11,7 @@ interface InstalledMod {
   description: string | null;
   icon: number[] | null;
   enabled: boolean;
+  compatibility: "compatible" | "potentially_incompatible" | "unknown";
 }
 
 function iconDataUrl(bytes: number[]) {
@@ -23,7 +24,11 @@ function iconDataUrl(bytes: number[]) {
   return `data:${type};base64,${btoa(String.fromCharCode(...bytes))}`;
 }
 
-export default function Mods({ onError }: { onError: (reason: unknown) => void }) {
+export default function Mods({ gameVersion, launchMode, onError }: {
+  gameVersion: string;
+  launchMode: "Vanilla" | "Fabric";
+  onError: (reason: unknown) => void;
+}) {
   const [mods, setMods] = useState<InstalledMod[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
@@ -31,13 +36,13 @@ export default function Mods({ onError }: { onError: (reason: unknown) => void }
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      setMods(await invoke<InstalledMod[]>("get_installed_mods"));
+      setMods(await invoke<InstalledMod[]>("get_installed_mods", { gameVersion, launchMode }));
     } catch (reason) {
       onError(reason);
     } finally {
       setLoading(false);
     }
-  }, [onError]);
+  }, [gameVersion, launchMode, onError]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -72,6 +77,7 @@ export default function Mods({ onError }: { onError: (reason: unknown) => void }
       onError(reason);
     }
   };
+  const incompatibleCount = mods.filter((mod) => mod.compatibility === "potentially_incompatible").length;
 
   return (
     <div className="mx-auto max-w-3xl">
@@ -79,6 +85,7 @@ export default function Mods({ onError }: { onError: (reason: unknown) => void }
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-white">Mods</h1>
           <p className="mt-1 text-xs text-slate-400">Manage mods in your local Minecraft mods folder.</p>
+          <p className="mt-1 text-[11px] text-slate-500">Checking for Minecraft {gameVersion} · {launchMode}</p>
         </div>
         <div className="flex gap-2">
           <button onClick={() => void refresh()} disabled={loading} className="primary-button">
@@ -92,6 +99,11 @@ export default function Mods({ onError }: { onError: (reason: unknown) => void }
 
       <section className="settings-group mt-6">
         <div className="settings-heading">Installed mods <span className="ml-auto text-[11px] text-slate-500">{mods.length}</span></div>
+        {incompatibleCount > 0 && (
+          <p role="status" className="border-b border-amber-300/10 bg-amber-300/[0.06] px-4 py-3 text-xs text-amber-200">
+            {incompatibleCount} mod{incompatibleCount === 1 ? "" : "s"} may not match this Minecraft profile. You can still launch the game.
+          </p>
+        )}
         {loading && mods.length === 0 ? (
           <div className="flex items-center justify-center gap-2 p-10 text-xs text-slate-400"><LoaderCircle size={15} className="animate-spin" /> Scanning mods folder…</div>
         ) : mods.length === 0 ? (
@@ -110,6 +122,9 @@ export default function Mods({ onError }: { onError: (reason: unknown) => void }
                     <h2 className="truncate text-sm font-medium text-slate-100">{mod.name}</h2>
                     {mod.version && <span className="text-[11px] text-slate-400">{mod.version}</span>}
                     <span className={`rounded-full px-2 py-0.5 text-[10px] ${mod.enabled ? "bg-emerald-400/10 text-emerald-300" : "bg-slate-400/10 text-slate-400"}`}>{mod.enabled ? "Enabled" : "Disabled"}</span>
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] ${mod.compatibility === "compatible" ? "bg-emerald-400/10 text-emerald-300" : mod.compatibility === "potentially_incompatible" ? "bg-amber-400/10 text-amber-200" : "bg-slate-400/10 text-slate-400"}`}>
+                      {mod.compatibility === "compatible" ? "Compatible" : mod.compatibility === "potentially_incompatible" ? "Potentially incompatible" : "Unknown"}
+                    </span>
                   </div>
                   <p className="truncate text-[11px] text-slate-500">{mod.description || mod.id || mod.filename}</p>
                 </div>

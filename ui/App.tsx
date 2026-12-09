@@ -165,7 +165,7 @@ export default function App() {
         }}
       />
     );
-    if (page === "Mods") return <Mods onError={reportError} />;
+    if (page === "Mods") return <Mods gameVersion={launcher.version} launchMode={launcher.launch_mode} onError={reportError} />;
     if (page === "Accounts") return (
       <Accounts
         state={launcher}
