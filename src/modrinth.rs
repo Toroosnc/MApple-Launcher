@@ -5,10 +5,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use semver::{Version, VersionReq};
 use serde::Serialize;
 use sha2::{Digest, Sha512};
 
 use crate::game::minecraft_dir;
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ModCompatibility {
+    Compatible,
+    PotentiallyIncompatible,
+    Unknown,
+}
 
 #[derive(Serialize)]
 pub(crate) struct InstalledMod {
@@ -19,6 +28,7 @@ pub(crate) struct InstalledMod {
     description: Option<String>,
     icon: Option<Vec<u8>>,
     enabled: bool,
+    compatibility: ModCompatibility,
 }
 
 fn is_mod_file(path: &Path) -> bool {
@@ -62,11 +72,18 @@ fn read_mod_metadata(path: &Path) -> (Option<serde_json::Value>, Option<Vec<u8>>
     (metadata, icon)
 }
 
-pub(crate) fn installed_mods() -> Result<Vec<InstalledMod>, String> {
-    installed_mods_in(&minecraft_dir()?.join("mods"))
+pub(crate) fn installed_mods(
+    game_version: &str,
+    launch_mode: &str,
+) -> Result<Vec<InstalledMod>, String> {
+    installed_mods_in(&minecraft_dir()?.join("mods"), game_version, launch_mode)
 }
 
-fn installed_mods_in(directory: &Path) -> Result<Vec<InstalledMod>, String> {
+fn installed_mods_in(
+    directory: &Path,
+    game_version: &str,
+    launch_mode: &str,
+) -> Result<Vec<InstalledMod>, String> {
     if !directory.exists() {
         return Ok(vec![]);
     }
@@ -114,6 +131,7 @@ fn installed_mods_in(directory: &Path) -> Result<Vec<InstalledMod>, String> {
                 filename,
                 icon,
                 enabled,
+                compatibility: mod_compatibility(metadata.as_ref(), game_version, launch_mode),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -121,11 +139,71 @@ fn installed_mods_in(directory: &Path) -> Result<Vec<InstalledMod>, String> {
     Ok(mods)
 }
 
-pub(crate) fn installed_mod_files() -> Result<Vec<String>, String> {
-    Ok(installed_mods()?
-        .into_iter()
-        .map(|installed_mod| installed_mod.filename)
-        .collect())
+fn mod_compatibility(
+    metadata: Option<&serde_json::Value>,
+    game_version: &str,
+    launch_mode: &str,
+) -> ModCompatibility {
+    let Some(metadata) = metadata else {
+        return ModCompatibility::Unknown;
+    };
+    if launch_mode == "Vanilla" {
+        return ModCompatibility::PotentiallyIncompatible;
+    }
+    let Some(dependencies) = metadata["depends"].as_object() else {
+        return ModCompatibility::Unknown;
+    };
+    if dependencies
+        .keys()
+        .any(|dependency| dependency != "minecraft")
+    {
+        return ModCompatibility::Unknown;
+    }
+    let Some(requirement) = dependencies
+        .get("minecraft")
+        .and_then(|value| value.as_str())
+    else {
+        return ModCompatibility::Unknown;
+    };
+    let Some(version) = Version::parse(game_version)
+        .ok()
+        .or_else(|| Version::parse(&format!("{game_version}.0")).ok())
+    else {
+        return ModCompatibility::Unknown;
+    };
+    let Some(requirement) = normalize_minecraft_requirement(requirement) else {
+        return ModCompatibility::Unknown;
+    };
+    let Ok(requirement) = VersionReq::parse(&requirement) else {
+        return ModCompatibility::Unknown;
+    };
+    if requirement.matches(&version) {
+        ModCompatibility::Compatible
+    } else {
+        ModCompatibility::PotentiallyIncompatible
+    }
+}
+
+fn normalize_minecraft_requirement(requirement: &str) -> Option<String> {
+    requirement
+        .split(|character: char| character.is_whitespace() || character == ',')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let version_start =
+                part.find(|character: char| character.is_ascii_digit() || character == '*')?;
+            let (operator, version) = part.split_at(version_start);
+            let version = if version.split('.').count() == 2
+                && version.split('.').all(|part| part.parse::<u64>().is_ok())
+            {
+                format!("{version}.0")
+            } else {
+                version.to_owned()
+            };
+            Some(format!("{operator}{version}"))
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|parts| !parts.is_empty())
+        .map(|parts| parts.join(","))
 }
 
 fn mod_path(filename: &str) -> Result<PathBuf, String> {
@@ -182,7 +260,7 @@ mod tests {
             .start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
             .unwrap();
         archive
-            .write_all(br#"{"id":"testmod","name":"Test Mod","version":"1.2.3","description":"Example","icon":{"64":"icon.png"}}"#)
+            .write_all(br#"{"id":"testmod","name":"Test Mod","version":"1.2.3","description":"Example","icon":{"64":"icon.png"},"depends":{"minecraft":">=1.21 <1.22"}}"#)
             .unwrap();
         archive
             .start_file("icon.png", zip::write::SimpleFileOptions::default())
@@ -191,7 +269,7 @@ mod tests {
         archive.finish().unwrap();
         fs::write(directory.join("plain.jar.disabled"), b"not a zip").unwrap();
 
-        let mods = installed_mods_in(&directory).unwrap();
+        let mods = installed_mods_in(&directory, "1.21.4", "Fabric").unwrap();
         assert_eq!(mods.len(), 2);
         let metadata_mod = mods
             .iter()
@@ -202,13 +280,56 @@ mod tests {
         assert_eq!(metadata_mod.description.as_deref(), Some("Example"));
         assert_eq!(metadata_mod.icon.as_deref(), Some(b"icon".as_slice()));
         assert!(metadata_mod.enabled);
+        assert!(matches!(
+            metadata_mod.compatibility,
+            ModCompatibility::Compatible
+        ));
         let fallback_mod = mods
             .iter()
             .find(|mod_file| mod_file.filename == "plain.jar.disabled")
             .unwrap();
         assert_eq!(fallback_mod.name, "plain");
         assert!(!fallback_mod.enabled);
+        assert!(matches!(
+            fallback_mod.compatibility,
+            ModCompatibility::Unknown
+        ));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mod_compatibility_only_flags_known_mismatches() {
+        let metadata = serde_json::json!({"depends": {"minecraft": ">=1.21 <1.22"}});
+        assert!(matches!(
+            mod_compatibility(Some(&metadata), "1.20.6", "Fabric"),
+            ModCompatibility::PotentiallyIncompatible
+        ));
+        assert!(matches!(
+            mod_compatibility(Some(&metadata), "1.21.4", "Vanilla"),
+            ModCompatibility::PotentiallyIncompatible
+        ));
+        assert!(matches!(
+            mod_compatibility(Some(&metadata), "26.1", "Fabric"),
+            ModCompatibility::PotentiallyIncompatible
+        ));
+        assert!(matches!(
+            mod_compatibility(Some(&serde_json::json!({})), "1.21.4", "Fabric"),
+            ModCompatibility::Unknown
+        ));
+        assert!(matches!(
+            mod_compatibility(
+                Some(
+                    &serde_json::json!({"depends": {"minecraft": ">=1.21", "fabricloader": ">=0.16"}})
+                ),
+                "1.21.4",
+                "Fabric"
+            ),
+            ModCompatibility::Unknown
+        ));
+        assert!(matches!(
+            mod_compatibility(Some(&metadata), "invalid", "Fabric"),
+            ModCompatibility::Unknown
+        ));
     }
 }
 

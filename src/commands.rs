@@ -249,8 +249,14 @@ pub(crate) async fn get_fabric_versions() -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub(crate) fn get_installed_mods() -> Result<Vec<InstalledMod>, String> {
-    installed_mods()
+pub(crate) fn get_installed_mods(
+    game_version: String,
+    launch_mode: String,
+) -> Result<Vec<InstalledMod>, String> {
+    if !matches!(launch_mode.as_str(), "Vanilla" | "Fabric") {
+        return Err("Launch mode must be Vanilla or Fabric.".into());
+    }
+    installed_mods(&game_version, &launch_mode)
 }
 
 #[tauri::command]

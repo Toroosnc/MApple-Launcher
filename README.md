@@ -106,7 +106,7 @@ The UI calls the existing Rust launcher logic through Tauri commands in `src/com
 - Version selection includes Mojang's releases; Fabric mode filters to supported Minecraft versions and automatically selects a compatible release when needed.
 - Choose Vanilla or Fabric on Home or Versions; the selected launch type is saved with MApple settings.
 - Saved server entries, Java version detection, and RAM-aware configurable Minecraft heap memory.
-- Modrinth mod search, compatible Fabric file downloads, required dependency downloads, SHA-512 verification, and a basic mods-folder manager.
+- Modrinth mod search, compatible Fabric file downloads, required dependency downloads, SHA-512 verification, and a mods-folder manager with compatibility warnings for the selected Minecraft profile.
 - Settings are stored in the user's application config directory.
 
 ## Not yet implemented
