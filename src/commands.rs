@@ -15,9 +15,13 @@ const NETWORK_RETRIES: usize = 3;
 
 use crate::{
     auth::microsoft_login,
-    game::{game_start_failure_message, launch_minecraft, minecraft_dir},
+    game::{game_start_failure_message, launch_minecraft_in_directory, minecraft_dir},
     models::{AuthEvent, LaunchEvent, LaunchMode, MinecraftAccount, Settings, Theme},
-    modrinth::{InstalledMod, delete_mod, installed_mods, set_mod_enabled},
+    modrinth::{
+        InstalledMod, InstalledModpack, ModrinthProject, delete_mod, install_mod_project,
+        install_modpack, installed_modpacks, installed_mods, modpack_instance, search_modrinth,
+        set_mod_enabled,
+    },
     settings::{detected_ram_mb, maximum_memory_mb, valid_offline_username},
     skins::{fetch_official_skin, offline_skin_path, upload_minecraft_skin},
 };
@@ -277,6 +281,37 @@ pub(crate) fn get_mods_directory() -> Result<String, String> {
 }
 
 #[tauri::command]
+pub(crate) fn search_modrinth_projects(
+    query: String,
+    project_type: String,
+    game_version: String,
+) -> Result<Vec<ModrinthProject>, String> {
+    search_modrinth(&query, &project_type, &game_version)
+}
+
+#[tauri::command]
+pub(crate) fn install_modrinth_mod(
+    project_id: String,
+    game_version: String,
+) -> Result<String, String> {
+    install_mod_project(&project_id, &game_version)
+}
+
+#[tauri::command]
+pub(crate) fn install_modrinth_modpack(
+    project_id: String,
+    game_version: String,
+    icon_url: Option<String>,
+) -> Result<InstalledModpack, String> {
+    install_modpack(&project_id, &game_version, icon_url.as_deref())
+}
+
+#[tauri::command]
+pub(crate) fn get_installed_modpacks() -> Result<Vec<InstalledModpack>, String> {
+    installed_modpacks()
+}
+
+#[tauri::command]
 pub(crate) async fn set_game_version(version: String, launch_mode: String) -> Result<(), String> {
     let mut settings = read_settings()?;
     let releases = release_versions().await?;
@@ -502,7 +537,72 @@ pub(crate) fn launch_game(app: AppHandle, auth: State<'_, AuthState>) -> Result<
     let memory_mb = settings.memory_mb;
     let java_path = settings.java_path;
     let use_fabric = matches!(settings.launch_mode, LaunchMode::Fabric);
+    start_game(
+        app,
+        version,
+        memory_mb,
+        java_path,
+        username,
+        account,
+        use_fabric,
+        minecraft_dir()?,
+        None,
+        true,
+    )
+}
 
+#[tauri::command]
+pub(crate) fn launch_modpack(
+    app: AppHandle,
+    auth: State<'_, AuthState>,
+    project_id: String,
+) -> Result<(), String> {
+    let (modpack, game_dir) = modpack_instance(&project_id)?;
+    let settings = read_settings()?;
+    let account = auth
+        .account
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    let username = account.as_ref().map_or_else(
+        || {
+            settings
+                .profiles
+                .get(settings.active_profile)
+                .cloned()
+                .unwrap_or_else(|| "Player".into())
+        },
+        |account| account.username.clone(),
+    );
+    if account.is_none() && !valid_offline_username(&username) {
+        return Err("Choose a valid offline profile name in Accounts before playing.".into());
+    }
+    start_game(
+        app,
+        modpack.game_version,
+        settings.memory_mb,
+        settings.java_path,
+        username,
+        account,
+        true,
+        game_dir,
+        Some(modpack.loader_version),
+        false,
+    )
+}
+
+fn start_game(
+    app: AppHandle,
+    version: String,
+    memory_mb: u16,
+    java_path: String,
+    username: String,
+    account: Option<MinecraftAccount>,
+    use_fabric: bool,
+    game_dir: PathBuf,
+    loader_version: Option<String>,
+    offline_skin: bool,
+) -> Result<(), String> {
     thread::spawn(move || {
         let (sender, receiver) = mpsc::channel();
         let progress_app = app.clone();
@@ -514,8 +614,17 @@ pub(crate) fn launch_game(app: AppHandle, auth: State<'_, AuthState>) -> Result<
             }
         });
 
-        match launch_minecraft(
-            &version, memory_mb, &java_path, username, account, use_fabric, &sender,
+        match launch_minecraft_in_directory(
+            &version,
+            memory_mb,
+            &java_path,
+            username,
+            account,
+            use_fabric,
+            game_dir.clone(),
+            loader_version.as_deref(),
+            offline_skin,
+            &sender,
         ) {
             Ok(mut child) => {
                 let _ = app.emit("launcher-progress", "Waiting for Minecraft to initialize…");
@@ -526,7 +635,7 @@ pub(crate) fn launch_game(app: AppHandle, auth: State<'_, AuthState>) -> Result<
                             drop(sender);
                             let _ = app.emit(
                                 "launcher-error",
-                                game_start_failure_message(minecraft_dir(), exit),
+                                game_start_failure_message(Ok(game_dir), exit),
                             );
                             return;
                         }

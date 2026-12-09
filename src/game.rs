@@ -27,6 +27,10 @@ pub(crate) fn minecraft_dir() -> Result<PathBuf, String> {
 }
 
 pub(crate) fn fabric_library_path(coordinate: &str) -> Result<PathBuf, String> {
+    fabric_library_path_in(&minecraft_dir()?, coordinate)
+}
+
+fn fabric_library_path_in(directory: &PathBuf, coordinate: &str) -> Result<PathBuf, String> {
     let parts = coordinate.split(':').collect::<Vec<_>>();
     if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
         return Err(format!(
@@ -41,27 +45,33 @@ pub(crate) fn fabric_library_path(coordinate: &str) -> Result<PathBuf, String> {
         parts[1],
         parts[2]
     );
-    safe_child(&minecraft_dir()?, &format!("libraries/{relative}"))
+    safe_child(directory, &format!("libraries/{relative}"))
 }
 
 pub(crate) fn prepare_fabric_profile(
     client: &reqwest::blocking::Client,
     version_id: &str,
+    requested_loader: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let loaders = fetch_json(
-        client,
-        &format!("https://meta.fabricmc.net/v2/versions/loader/{version_id}"),
-    )?;
-    let loader_version = loaders
-        .as_array()
-        .and_then(|loaders| {
-            loaders
-                .iter()
-                .find(|loader| loader["loader"]["stable"] == true)
-                .or_else(|| loaders.first())
-        })
-        .and_then(|loader| loader["loader"]["version"].as_str())
-        .ok_or_else(|| format!("No Fabric loader is available for Minecraft {version_id}."))?;
+    let loader_version = if let Some(loader) = requested_loader {
+        loader.to_owned()
+    } else {
+        let loaders = fetch_json(
+            client,
+            &format!("https://meta.fabricmc.net/v2/versions/loader/{version_id}"),
+        )?;
+        loaders
+            .as_array()
+            .and_then(|loaders| {
+                loaders
+                    .iter()
+                    .find(|loader| loader["loader"]["stable"] == true)
+                    .or_else(|| loaders.first())
+            })
+            .and_then(|loader| loader["loader"]["version"].as_str())
+            .ok_or_else(|| format!("No Fabric loader is available for Minecraft {version_id}."))?
+            .to_owned()
+    };
     let profile = fetch_json(
         client,
         &format!(
@@ -91,8 +101,35 @@ pub(crate) fn launch_minecraft(
     use_fabric: bool,
     events: &Sender<LaunchEvent>,
 ) -> Result<Child, String> {
-    let use_offline_skin =
-        account.is_none() && offline_skin_path(&offline_username).is_ok_and(|path| path.is_file());
+    launch_minecraft_in_directory(
+        version_id,
+        memory_mb,
+        java_path,
+        offline_username,
+        account,
+        use_fabric,
+        minecraft_dir()?,
+        None,
+        true,
+        events,
+    )
+}
+
+pub(crate) fn launch_minecraft_in_directory(
+    version_id: &str,
+    memory_mb: u16,
+    java_path: &str,
+    offline_username: String,
+    account: Option<MinecraftAccount>,
+    use_fabric: bool,
+    game_dir: PathBuf,
+    loader_version: Option<&str>,
+    offline_skin: bool,
+    events: &Sender<LaunchEvent>,
+) -> Result<Child, String> {
+    let use_offline_skin = offline_skin
+        && account.is_none()
+        && offline_skin_path(&offline_username).is_ok_and(|path| path.is_file());
     let send = |message: String| {
         let _ = events.send(LaunchEvent::Progress(message));
     };
@@ -102,7 +139,7 @@ pub(crate) fn launch_minecraft(
         .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|error| error.to_string())?;
-    let game_dir = minecraft_dir()?;
+    fs::create_dir_all(&game_dir).map_err(|error| error.to_string())?;
     let manifest = fetch_json(
         &client,
         "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json",
@@ -131,8 +168,10 @@ pub(crate) fn launch_minecraft(
     let metadata = fetch_json(&client, version_url)?;
     let fabric_profile = if use_fabric {
         send("Preparing Fabric Loader…".into());
-        let profile = prepare_fabric_profile(&client, &version_id)?;
-        remove_offline_skin_mods(&game_dir, &version_id)?;
+        let profile = prepare_fabric_profile(&client, &version_id, loader_version)?;
+        if offline_skin {
+            remove_offline_skin_mods(&game_dir, &version_id)?;
+        }
         if use_offline_skin {
             match prepare_offline_skin_runtime(&version_id, &offline_username, &game_dir) {
                 Ok(()) => Some(profile),
@@ -196,7 +235,7 @@ pub(crate) fn launch_minecraft(
             let coordinate = library["name"]
                 .as_str()
                 .ok_or("Fabric returned a library without a Maven coordinate.")?;
-            let path = fabric_library_path(coordinate)?;
+            let path = fabric_library_path_in(&game_dir, coordinate)?;
             let relative = path
                 .strip_prefix(game_dir.join("libraries"))
                 .map_err(|error| error.to_string())?;
@@ -306,7 +345,7 @@ pub(crate) fn launch_minecraft(
             ":"
         });
     if let Some(profile) = &fabric_profile {
-        verify_fabric_main_class(profile, &classpath)?;
+        verify_fabric_main_class(profile, &classpath, &game_dir)?;
     }
     let game_dir_string = game_dir.to_string_lossy().into_owned();
     let assets_root = game_dir.join("assets").to_string_lossy().into_owned();
@@ -548,7 +587,11 @@ pub(crate) fn replace_classpath_argument(arguments: &mut Vec<String>, classpath:
     arguments.extend(["-cp".into(), classpath.into()]);
 }
 
-fn verify_fabric_main_class(profile: &serde_json::Value, classpath: &str) -> Result<(), String> {
+fn verify_fabric_main_class(
+    profile: &serde_json::Value,
+    classpath: &str,
+    game_dir: &PathBuf,
+) -> Result<(), String> {
     let main_class = profile["mainClass"]
         .as_str()
         .ok_or("Fabric returned a launch profile without a main class.")?;
@@ -564,7 +607,7 @@ fn verify_fabric_main_class(profile: &serde_json::Value, classpath: &str) -> Res
         })
         .and_then(|library| library["name"].as_str())
         .ok_or("Fabric's launch profile has no fabric-loader library.")?;
-    let loader_path = fabric_library_path(loader)?;
+    let loader_path = fabric_library_path_in(game_dir, loader)?;
     if !classpath
         .split(if cfg!(target_os = "windows") {
             ';'

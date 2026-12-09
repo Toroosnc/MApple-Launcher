@@ -6,10 +6,93 @@ use std::{
 };
 
 use semver::{Version, VersionReq};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 
 use crate::game::minecraft_dir;
+
+#[derive(Serialize)]
+pub(crate) struct ModrinthProject {
+    id: String,
+    title: String,
+    description: String,
+    author: String,
+    downloads: u64,
+    icon_url: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct InstalledModpack {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) game_version: String,
+    pub(crate) loader_version: String,
+    pub(crate) icon_url: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ModpackMetadata {
+    id: String,
+    name: String,
+    version: String,
+    game_version: String,
+    loader_version: String,
+    icon_url: Option<String>,
+}
+
+fn modrinth_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .user_agent("MAppleLauncher/0.1.1")
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn search_modrinth(
+    query: &str,
+    project_type: &str,
+    game_version: &str,
+) -> Result<Vec<ModrinthProject>, String> {
+    if !matches!(project_type, "mod" | "modpack") {
+        return Err("Project type must be mod or modpack.".into());
+    }
+    let client = modrinth_client()?;
+    let facets = serde_json::to_string(&[
+        vec![format!("project_type:{project_type}")],
+        vec![format!("versions:{game_version}")],
+        vec!["categories:fabric".to_owned()],
+    ])
+    .map_err(|error| error.to_string())?;
+    let response: serde_json::Value = client
+        .get("https://api.modrinth.com/v2/search")
+        .query(&[("query", query), ("facets", &facets), ("limit", "20")])
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(|response| response.json())
+        .map_err(|error| format!("Modrinth search failed: {error}"))?;
+    response["hits"]
+        .as_array()
+        .ok_or("Modrinth returned invalid search results.")?
+        .iter()
+        .map(|hit| {
+            Ok(ModrinthProject {
+                id: hit["project_id"]
+                    .as_str()
+                    .ok_or("Modrinth result has no project ID.")?
+                    .to_owned(),
+                title: hit["title"]
+                    .as_str()
+                    .ok_or("Modrinth result has no title.")?
+                    .to_owned(),
+                description: hit["description"].as_str().unwrap_or_default().to_owned(),
+                author: hit["author"].as_str().unwrap_or_default().to_owned(),
+                downloads: hit["downloads"].as_u64().unwrap_or_default(),
+                icon_url: hit["icon_url"].as_str().map(str::to_owned),
+            })
+        })
+        .collect()
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -238,6 +321,360 @@ pub(crate) fn delete_mod(filename: &str) -> Result<(), String> {
     fs::remove_file(path).map_err(|error| format!("Could not delete {filename}: {error}"))
 }
 
+fn instances_dir() -> Result<PathBuf, String> {
+    Ok(minecraft_dir()?.join("instances"))
+}
+
+fn safe_instance_id(id: &str) -> Result<&str, String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err("Invalid Modrinth project ID.".into());
+    }
+    Ok(id)
+}
+
+fn safe_pack_path(root: &Path, path: &str) -> Result<PathBuf, String> {
+    if path.contains('\\') {
+        return Err("Modpack contains an unsafe file path.".into());
+    }
+    let relative = Path::new(path);
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(format!("Modpack contains an unsafe file path: {path}"));
+    }
+    Ok(root.join(relative))
+}
+
+fn write_pack_file(
+    client: &reqwest::blocking::Client,
+    root: &Path,
+    file: &serde_json::Value,
+) -> Result<(), String> {
+    let path = file["path"]
+        .as_str()
+        .ok_or("Modrinth modpack file has no path.")?;
+    let destination = safe_pack_path(root, path)?;
+    let url = file["downloads"]
+        .as_array()
+        .and_then(|downloads| downloads.first())
+        .and_then(serde_json::Value::as_str)
+        .ok_or("Modrinth modpack file has no download URL.")?;
+    if reqwest::Url::parse(url)
+        .map_err(|error| error.to_string())?
+        .scheme()
+        != "https"
+    {
+        return Err("Modpack files must use HTTPS download URLs.".into());
+    }
+    let response = client
+        .get(url)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| format!("Could not download modpack file {path}: {error}"))?;
+    if response.url().scheme() != "https" {
+        return Err("Modpack download redirected to a non-HTTPS URL.".into());
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > 256 * 1024 * 1024)
+    {
+        return Err(format!("Modpack file {path} exceeds the 256 MiB limit."));
+    }
+    let bytes = response
+        .bytes()
+        .map_err(|error| format!("Could not read modpack file {path}: {error}"))?;
+    if bytes.len() > 256 * 1024 * 1024 {
+        return Err(format!("Modpack file {path} exceeds the 256 MiB limit."));
+    }
+    let hashes = &file["hashes"];
+    let valid = hashes["sha512"].as_str().is_some_and(|expected| {
+        Sha512::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            == expected
+    }) || hashes["sha1"].as_str().is_some_and(|expected| {
+        sha1::Sha1::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            == expected
+    });
+    if !valid {
+        return Err(format!("Modpack file {path} failed its checksum."));
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    fs::write(destination, bytes).map_err(|error| error.to_string())
+}
+
+fn extract_pack_overrides(
+    archive: &mut zip::ZipArchive<impl Read + std::io::Seek>,
+    instance_dir: &Path,
+) -> Result<(), String> {
+    for index in 0..archive.len() {
+        let file = archive.by_index(index).map_err(|error| error.to_string())?;
+        let name = file.name().to_owned();
+        let relative = ["overrides/", "client-overrides/"]
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix));
+        let Some(relative) = relative else {
+            continue;
+        };
+        let destination = safe_pack_path(instance_dir, relative)?;
+        if file.is_dir() {
+            fs::create_dir_all(destination).map_err(|error| error.to_string())?;
+            continue;
+        }
+        if file.size() > 256 * 1024 * 1024 {
+            return Err(format!(
+                "Modpack override {relative} exceeds the 256 MiB limit."
+            ));
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut output = fs::File::create(destination).map_err(|error| error.to_string())?;
+        std::io::copy(&mut file.take(256 * 1024 * 1024), &mut output)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn install_modpack(
+    project_id: &str,
+    game_version: &str,
+    icon_url: Option<&str>,
+) -> Result<InstalledModpack, String> {
+    safe_instance_id(project_id)?;
+    let client = modrinth_client()?;
+    let versions: serde_json::Value = client
+        .get(format!(
+            "https://api.modrinth.com/v2/project/{project_id}/version"
+        ))
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(|response| response.json())
+        .map_err(|error| format!("Could not load Modrinth modpack versions: {error}"))?;
+    let version = versions
+        .as_array()
+        .and_then(|versions| {
+            versions.iter().find(|version| {
+                version["game_versions"]
+                    .as_array()
+                    .is_some_and(|versions| versions.iter().any(|entry| entry == game_version))
+                    && version["loaders"]
+                        .as_array()
+                        .is_some_and(|loaders| loaders.iter().any(|loader| loader == "fabric"))
+            })
+        })
+        .ok_or("This modpack has no Fabric version for the selected Minecraft version.")?;
+    let file = version["files"]
+        .as_array()
+        .and_then(|files| {
+            files.iter().find(|file| {
+                file["filename"]
+                    .as_str()
+                    .is_some_and(|name| name.ends_with(".mrpack"))
+            })
+        })
+        .ok_or("Modrinth did not provide a .mrpack file.")?;
+    let pack_url = file["url"]
+        .as_str()
+        .ok_or("Modrinth modpack has no download URL.")?;
+    if reqwest::Url::parse(pack_url)
+        .map_err(|error| error.to_string())?
+        .scheme()
+        != "https"
+    {
+        return Err("Modpack downloads must use HTTPS.".into());
+    }
+    let response = client
+        .get(pack_url)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| format!("Could not download the modpack: {error}"))?;
+    if response.url().scheme() != "https" {
+        return Err("Modpack download redirected to a non-HTTPS URL.".into());
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > 512 * 1024 * 1024)
+    {
+        return Err("Modpack archive exceeds the 512 MiB limit.".into());
+    }
+    let pack_bytes = response
+        .bytes()
+        .map_err(|error| format!("Could not read the modpack archive: {error}"))?;
+    if pack_bytes.len() > 512 * 1024 * 1024 {
+        return Err("Modpack archive exceeds the 512 MiB limit.".into());
+    }
+    let expected_hash = file["hashes"]["sha512"]
+        .as_str()
+        .ok_or("Modrinth modpack archive has no SHA-512 checksum.")?;
+    let actual_hash = Sha512::digest(&pack_bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if actual_hash != expected_hash {
+        return Err("Modrinth modpack archive failed its SHA-512 checksum.".into());
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(pack_bytes))
+        .map_err(|error| format!("Invalid Modrinth modpack archive: {error}"))?;
+    let index: serde_json::Value = serde_json::from_reader(
+        archive
+            .by_name("modrinth.index.json")
+            .map_err(|error| format!("Modrinth pack has no index: {error}"))?,
+    )
+    .map_err(|error| format!("Invalid Modrinth pack index: {error}"))?;
+    if index["formatVersion"]
+        .as_u64()
+        .is_none_or(|format| !(1..=2).contains(&format))
+    {
+        return Err("Unsupported Modrinth modpack format.".into());
+    }
+    let dependencies = index["dependencies"]
+        .as_object()
+        .ok_or("Modrinth pack has no dependencies.")?;
+    if dependencies
+        .keys()
+        .any(|key| key != "minecraft" && key != "fabric-loader")
+    {
+        return Err("This modpack uses an unsupported loader. Only Fabric modpacks are currently supported.".into());
+    }
+    let game_version = dependencies
+        .get("minecraft")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("Modrinth pack does not specify a Minecraft version.")?
+        .to_owned();
+    let loader_version = dependencies
+        .get("fabric-loader")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("This modpack does not specify Fabric Loader.")?
+        .to_owned();
+    if loader_version.is_empty()
+        || !loader_version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'+'))
+    {
+        return Err("Modrinth pack contains an invalid Fabric Loader version.".into());
+    }
+    let root = instances_dir()?;
+    let instance_dir = root.join(project_id);
+    if instance_dir.exists() {
+        return Err("This modpack is already installed.".into());
+    }
+    fs::create_dir_all(&instance_dir).map_err(|error| error.to_string())?;
+    let result = (|| {
+        extract_pack_overrides(&mut archive, &instance_dir)?;
+        for file in index["files"].as_array().into_iter().flatten() {
+            if file["env"]["client"] == "unsupported" {
+                continue;
+            }
+            write_pack_file(&client, &instance_dir, file)?;
+        }
+        let metadata = ModpackMetadata {
+            id: project_id.to_owned(),
+            name: index["name"]
+                .as_str()
+                .ok_or("Modrinth pack has no name.")?
+                .to_owned(),
+            version: version["version_number"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned(),
+            game_version,
+            loader_version,
+            icon_url: icon_url.map(str::to_owned),
+        };
+        fs::write(
+            instance_dir.join("mapple-modpack.json"),
+            serde_json::to_vec_pretty(&metadata).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(InstalledModpack {
+            id: metadata.id,
+            name: metadata.name,
+            version: metadata.version,
+            game_version: metadata.game_version,
+            loader_version: metadata.loader_version,
+            icon_url: metadata.icon_url,
+        })
+    })();
+    if result.is_err() {
+        fs::remove_dir_all(&instance_dir).map_err(|error| {
+            format!("Could not clean up incomplete modpack installation: {error}")
+        })?;
+    }
+    result
+}
+
+pub(crate) fn installed_modpacks() -> Result<Vec<InstalledModpack>, String> {
+    let root = instances_dir()?;
+    if !root.exists() {
+        return Ok(vec![]);
+    }
+    let entries = fs::read_dir(root)
+        .map_err(|error| error.to_string())?
+        .map(|entry| entry.map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut packs = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let path = entry.path().join("mapple-modpack.json");
+            path.is_file().then_some(path)
+        })
+        .map(|path| {
+            let bytes = fs::read(path).map_err(|error| error.to_string())?;
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+        })
+        .collect::<Result<Vec<ModpackMetadata>, String>>()?
+        .into_iter()
+        .map(|metadata| InstalledModpack {
+            id: metadata.id,
+            name: metadata.name,
+            version: metadata.version,
+            game_version: metadata.game_version,
+            loader_version: metadata.loader_version,
+            icon_url: metadata.icon_url,
+        })
+        .collect::<Vec<_>>();
+    packs.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+    Ok(packs)
+}
+
+pub(crate) fn modpack_instance(project_id: &str) -> Result<(InstalledModpack, PathBuf), String> {
+    safe_instance_id(project_id)?;
+    let instance_dir = instances_dir()?.join(project_id);
+    let metadata: ModpackMetadata = serde_json::from_slice(
+        &fs::read(instance_dir.join("mapple-modpack.json"))
+            .map_err(|error| format!("Could not read installed modpack: {error}"))?,
+    )
+    .map_err(|error| format!("Installed modpack metadata is invalid: {error}"))?;
+    if metadata.id != project_id {
+        return Err("Installed modpack ID does not match its directory.".into());
+    }
+    Ok((
+        InstalledModpack {
+            id: metadata.id,
+            name: metadata.name,
+            version: metadata.version,
+            game_version: metadata.game_version,
+            loader_version: metadata.loader_version,
+            icon_url: metadata.icon_url,
+        },
+        instance_dir,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +767,19 @@ mod tests {
             mod_compatibility(Some(&metadata), "invalid", "Fabric"),
             ModCompatibility::Unknown
         ));
+    }
+
+    #[test]
+    fn modpack_paths_and_ids_reject_traversal() {
+        let root = Path::new("/instances/test");
+        assert_eq!(
+            safe_pack_path(root, "mods/example.jar").unwrap(),
+            root.join("mods/example.jar")
+        );
+        assert!(safe_pack_path(root, "../outside.jar").is_err());
+        assert!(safe_pack_path(root, r"..\outside.jar").is_err());
+        assert!(safe_instance_id("../pack").is_err());
+        assert!(safe_instance_id("valid-pack_123").is_ok());
     }
 }
 
