@@ -14,6 +14,15 @@ interface InstalledMod {
   compatibility: "compatible" | "potentially_incompatible" | "unknown";
 }
 
+interface ModrinthProject {
+  id: string;
+  title: string;
+  description: string;
+  author: string;
+  downloads: number;
+  icon_url: string | null;
+}
+
 function iconDataUrl(bytes: number[]) {
   const signature = bytes.slice(0, 12).map((byte) => byte.toString(16).padStart(2, "0")).join("");
   const type = signature.startsWith("89504e470d0a1a0a") ? "image/png"
@@ -24,27 +33,73 @@ function iconDataUrl(bytes: number[]) {
   return `data:${type};base64,${btoa(String.fromCharCode(...bytes))}`;
 }
 
-export default function Mods({ gameVersion, launchMode, onError }: {
+export default function Mods({ gameVersion, launchMode, onError, onStatus }: {
   gameVersion: string;
   launchMode: "Vanilla" | "Fabric";
   onError: (reason: unknown) => void;
+  onStatus: (status: string) => void;
 }) {
   const [mods, setMods] = useState<InstalledMod[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<ModrinthProject[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [installing, setInstalling] = useState("");
+  const [resolvedVersion, setResolvedVersion] = useState(gameVersion);
+
+  useEffect(() => {
+    let active = true;
+    if (gameVersion === "latest release") {
+      void invoke<string[]>("get_release_versions").then((versions) => {
+        if (active && versions[0]) setResolvedVersion(versions[0]);
+      }).catch(onError);
+    } else {
+      setResolvedVersion(gameVersion);
+    }
+    return () => { active = false; };
+  }, [gameVersion, onError]);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      setMods(await invoke<InstalledMod[]>("get_installed_mods", { gameVersion, launchMode }));
+      setMods(await invoke<InstalledMod[]>("get_installed_mods", { gameVersion: resolvedVersion, launchMode }));
     } catch (reason) {
       onError(reason);
     } finally {
       setLoading(false);
     }
-  }, [gameVersion, launchMode, onError]);
+  }, [resolvedVersion, launchMode, onError]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
+  const search = async () => {
+    setSearching(true);
+    try {
+      setResults(await invoke<ModrinthProject[]>("search_modrinth_projects", {
+        query,
+        projectType: "mod",
+        gameVersion: resolvedVersion,
+      }));
+    } catch (reason) {
+      onError(reason);
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const install = async (project: ModrinthProject) => {
+    setInstalling(project.id);
+    try {
+      const message = await invoke<string>("install_modrinth_mod", { projectId: project.id, gameVersion: resolvedVersion });
+      onStatus(message);
+      await refresh();
+    } catch (reason) {
+      onError(reason);
+    } finally {
+      setInstalling("");
+    }
+  };
 
   const update = async (mod: InstalledMod, enabled: boolean) => {
     setBusy(mod.filename);
@@ -96,6 +151,31 @@ export default function Mods({ gameVersion, launchMode, onError }: {
           </button>
         </div>
       </div>
+
+      <section className="settings-group mt-6">
+        <div className="settings-heading">Browse Modrinth mods <span className="ml-auto text-[11px] text-slate-500">Fabric · Minecraft {resolvedVersion}</span></div>
+        <div className="flex gap-2 p-4">
+          <input className="field-input min-w-0 flex-1" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void search(); }} placeholder="Search mods on Modrinth" />
+          <button onClick={() => void search()} disabled={resolvedVersion === "latest release" || searching || installing !== ""} className="primary-button">{searching ? <LoaderCircle size={15} className="animate-spin" /> : null}Search</button>
+        </div>
+        {launchMode !== "Fabric" && <p className="px-4 pb-4 text-xs text-amber-200">Choose Fabric in Versions to install mods into this profile.</p>}
+        {results.length > 0 && <div className="divide-y divide-white/[0.06] border-t border-white/[0.06]">
+          {results.map((project) => (
+            <article key={project.id} className="flex items-center gap-3 px-4 py-3">
+              {project.icon_url ? <img src={project.icon_url} alt="" className="h-10 w-10 shrink-0 rounded-lg object-cover" /> : <div className="h-10 w-10 shrink-0 rounded-lg bg-indigo-400/10" />}
+              <div className="min-w-0 flex-1">
+                <h2 className="truncate text-sm font-medium text-slate-100">{project.title}</h2>
+                <p className="truncate text-[11px] text-slate-400">{project.description}</p>
+                <p className="mt-1 text-[10px] text-slate-500">by {project.author} · {project.downloads.toLocaleString()} downloads</p>
+              </div>
+              <button onClick={() => void install(project)} disabled={launchMode !== "Fabric" || installing !== ""} className="primary-button">
+                {installing === project.id ? <LoaderCircle size={15} className="animate-spin" /> : null}
+                {installing === project.id ? "Installing…" : "Install"}
+              </button>
+            </article>
+          ))}
+        </div>}
+      </section>
 
       <section className="settings-group mt-6">
         <div className="settings-heading">Installed mods <span className="ml-auto text-[11px] text-slate-500">{mods.length}</span></div>

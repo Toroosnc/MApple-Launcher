@@ -82,7 +82,7 @@ jobs:
             gh release create $env:RELEASE_TAG target/release/mapple-launcher.exe --repo $env:GH_REPO --title "MApple Launcher $env:RELEASE_TAG" --generate-notes
           }
 
-  ubuntu:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -96,17 +96,6 @@ jobs:
         with:
           node-version: 20
           cache: npm
-      - run: npm ci
-      - run: npm run build
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-
-  arch-linux:
-    runs-on: ubuntu-latest
-    container: archlinux:latest
-    steps:
-      - run: pacman -Syu --noconfirm --needed rust cargo nodejs npm base-devel git pkgconf libx11 libxkbcommon wayland libxrandr libxi libxcursor libxinerama mesa webkit2gtk-4.1 libayatana-appindicator librsvg
-      - uses: actions/checkout@v4
       - run: npm ci
       - run: npm run build
       - run: cargo test --locked

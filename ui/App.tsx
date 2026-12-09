@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from "react";
 import Accounts from "./Accounts";
 import Home from "./Home";
 import Mods from "./Mods";
+import Modpacks from "./Modpacks";
 import Settings from "./Settings";
 import Sidebar from "./Sidebar";
 import Versions from "./Versions";
@@ -77,7 +78,7 @@ export default function App() {
     };
   }, []);
 
-  const reportError = (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason));
+  const reportError = useCallback((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)), []);
   const loadSkin = useCallback(async () => {
     try {
       return await invoke<{ bytes: number[] | null; local: boolean }>("get_skin_preview");
@@ -101,6 +102,18 @@ export default function App() {
     setStatus("Preparing Minecraft…");
     try {
       await invoke("launch_game");
+    } catch (reason) {
+      setStarting(false);
+      reportError(reason);
+    }
+  };
+
+  const playModpack = async (id: string, name: string) => {
+    setError("");
+    setStarting(true);
+    setStatus(`Preparing ${name}…`);
+    try {
+      await invoke("launch_modpack", { projectId: id });
     } catch (reason) {
       setStarting(false);
       reportError(reason);
@@ -165,7 +178,8 @@ export default function App() {
         }}
       />
     );
-    if (page === "Mods") return <Mods gameVersion={launcher.version} launchMode={launcher.launch_mode} onError={reportError} />;
+    if (page === "Mods") return <Mods gameVersion={launcher.version} launchMode={launcher.launch_mode} onError={reportError} onStatus={setStatus} />;
+    if (page === "Modpacks") return <Modpacks gameVersion={launcher.version} onError={reportError} onLaunch={playModpack} />;
     if (page === "Accounts") return (
       <Accounts
         state={launcher}

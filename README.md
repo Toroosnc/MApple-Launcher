@@ -2,6 +2,10 @@
 
 A lightweight Rust desktop launcher prototype for Minecraft Java Edition.
 
+## License
+
+The source code is publicly viewable but proprietary and not open source. All rights are reserved; see [LICENSE](LICENSE). Third-party components retain their own licenses.
+
 ## Build and run
 
 Install the stable Rust toolchain from [rustup.rs](https://rustup.rs) and Node.js 20+, then run:
@@ -83,7 +87,7 @@ Tauri also requires WebKitGTK and the desktop indicator libraries:
 sudo pacman -S --needed webkit2gtk-4.1 libayatana-appindicator librsvg
 ```
 
-GitHub Actions builds and tests the project on Windows, Ubuntu, and Arch Linux for every push and pull request. Build output is placed in `target/release/` (`mapple-launcher.exe` on Windows).
+GitHub Actions builds and tests the project on Windows and Linux (Ubuntu) for every push and pull request. Build output is placed in `target/release/` (`mapple-launcher.exe` on Windows).
 
 ## Microsoft sign-in
 
@@ -106,12 +110,13 @@ The UI calls the existing Rust launcher logic through Tauri commands in `src/com
 - Version selection includes Mojang's releases; Fabric mode filters to supported Minecraft versions and automatically selects a compatible release when needed.
 - Choose Vanilla or Fabric on Home or Versions; the selected launch type is saved with MApple settings.
 - Saved server entries, Java version detection, and RAM-aware configurable Minecraft heap memory.
-- Modrinth mod search, compatible Fabric file downloads, required dependency downloads, SHA-512 verification, and a mods-folder manager with compatibility warnings for the selected Minecraft profile.
+- Modrinth mod search and one-click Fabric mod downloads into the active mods folder, including required dependencies and SHA-512 verification; installed mods show compatibility warnings for the selected profile.
+- Modrinth Fabric modpack search and installation into separate instance folders, with per-pack overrides, mods, libraries, assets, and launch profiles.
 - Settings are stored in the user's application config directory.
 
 ## Not yet implemented
 
-Modpacks, server status/ping, and connected multiplayer are not implemented yet. Choose Vanilla to launch without Fabric or Fabric to launch with Fabric Loader and installed compatible mods. Offline profile skins are displayed in-game only in Fabric mode; with a selected offline skin, MApple sets up Fabric API and RimSkin automatically. Signed-in skins are uploaded only when explicitly requested and require a Minecraft-owning Microsoft account. First launch downloads the selected game version and its assets to MApple's separate per-user data folder; later launches reuse verified cached files and fetch only missing or changed files. Settings are stored in the per-user configuration folder. Both paths are shown in Settings. A compatible Java runtime must already be installed; MApple checks the version required by the selected Minecraft release and reports a clear error if Java is missing or too old. Minecraft's recommended heap is calculated from detected system RAM and leaves at least 2 GB for the operating system and other apps where possible.
+Forge, NeoForge, and Quilt modpacks, server status/ping, and connected multiplayer are not implemented yet. Choose Vanilla to launch without Fabric or Fabric to launch with Fabric Loader and installed compatible mods. Offline profile skins are displayed in-game only in Fabric mode; with a selected offline skin, MApple sets up Fabric API and RimSkin automatically. Signed-in skins are uploaded only when explicitly requested and require a Minecraft-owning Microsoft account. First launch downloads the selected game version and its assets to MApple's separate per-user data folder; later launches reuse verified cached files and fetch only missing or changed files. Settings are stored in the per-user configuration folder. Both paths are shown in Settings. A compatible Java runtime must already be installed; MApple checks the version required by the selected Minecraft release and reports a clear error if Java is missing or too old. Minecraft's recommended heap is calculated from detected system RAM and leaves at least 2 GB for the operating system and other apps where possible.
 
 ## Contributors
 
