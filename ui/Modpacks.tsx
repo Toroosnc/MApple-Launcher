@@ -16,6 +16,7 @@ interface InstalledModpack {
   name: string;
   version: string;
   game_version: string;
+  loader: string;
   loader_version: string;
   icon_url: string | null;
 }
@@ -91,10 +92,10 @@ export default function Modpacks({ gameVersion, onError, onLaunch }: {
   return (
     <div className="mx-auto max-w-3xl">
       <h1 className="text-2xl font-semibold tracking-tight text-white">Modpacks</h1>
-      <p className="mt-1 text-xs text-slate-400">Discover Fabric modpacks. Each pack gets its own game folder.</p>
+      <p className="mt-1 text-xs text-slate-400">Discover Fabric and Forge modpacks. Each pack gets its own game folder.</p>
 
       <section className="settings-group mt-6">
-        <div className="settings-heading"><Boxes size={15} /> Browse Modrinth modpacks <span className="ml-auto text-[11px] text-slate-500">Fabric · Minecraft {resolvedVersion}</span></div>
+        <div className="settings-heading"><Boxes size={15} /> Browse Modrinth modpacks <span className="ml-auto text-[11px] text-slate-500">Fabric · Forge · Minecraft {resolvedVersion}</span></div>
         <div className="flex gap-2 p-4">
           <input className="field-input min-w-0 flex-1" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void search(); }} placeholder="Search Modrinth modpacks" />
           <button onClick={() => void search()} disabled={resolvedVersion === "latest release" || searching || installing !== ""} className="primary-button">{searching ? <LoaderCircle size={15} className="animate-spin" /> : <Search size={15} />} Search</button>
@@ -127,7 +128,7 @@ export default function Modpacks({ gameVersion, onError, onLaunch }: {
               {pack.icon_url ? <img src={pack.icon_url} alt="" className="h-10 w-10 shrink-0 rounded-lg object-cover" /> : <div className="h-10 w-10 shrink-0 rounded-lg bg-violet-400/10" />}
               <div className="min-w-0 flex-1">
                 <h2 className="truncate text-sm font-medium text-slate-100">{pack.name}</h2>
-                <p className="text-[11px] text-slate-400">Minecraft {pack.game_version} · Fabric {pack.loader_version} · {pack.version}</p>
+                <p className="text-[11px] text-slate-400">Minecraft {pack.game_version} · {pack.loader === "forge" ? "Forge" : "Fabric"} {pack.loader_version} · {pack.version}</p>
               </div>
               <button onClick={() => onLaunch(pack.id, pack.name)} className="primary-button"><Play size={15} /> Play</button>
             </article>
