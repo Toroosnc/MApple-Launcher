@@ -48,14 +48,75 @@ fn fabric_library_path_in(directory: &PathBuf, coordinate: &str) -> Result<PathB
     safe_child(directory, &format!("libraries/{relative}"))
 }
 
-pub(crate) fn prepare_fabric_profile(
+fn prepare_forge_profile(
     client: &reqwest::blocking::Client,
+    java_path: &str,
+    version_id: &str,
+    forge_version: &str,
+    game_dir: &PathBuf,
+) -> Result<serde_json::Value, String> {
+    let full_version = if forge_version.contains('-') {
+        forge_version.to_owned()
+    } else {
+        format!("{version_id}-{forge_version}")
+    };
+    let installer = game_dir.join("forge-installer.jar");
+    let installer_url = format!(
+        "https://maven.minecraftforge.net/net/minecraftforge/forge/{full_version}/forge-{full_version}-installer.jar"
+    );
+    download_verified(client, &installer_url, &installer, None)?;
+
+    let java = java_candidates(java_path)
+        .into_iter()
+        .find(|candidate| Command::new(candidate).arg("-version").output().is_ok())
+        .ok_or("A Java runtime is required to install Forge.")?;
+    let output = Command::new(java)
+        .arg("-jar")
+        .arg(&installer)
+        .arg("--installClient")
+        .arg(game_dir)
+        .output()
+        .map_err(|error| format!("Could not run the Forge installer: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Forge installation failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    let versions = game_dir.join("versions");
+    let mut profiles = fs::read_dir(&versions)
+        .map_err(|error| format!("Could not read Forge installations: {error}"))?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if !id.starts_with(&format!("{version_id}-forge-")) {
+                return None;
+            }
+            let path = entry.path().join(format!("{id}.json"));
+            fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        })
+        .collect::<Vec<serde_json::Value>>();
+    profiles.sort_by_key(|profile| profile["id"].as_str().unwrap_or_default().to_owned());
+    profiles
+        .pop()
+        .ok_or_else(|| "Forge installation did not create a launch profile.".to_owned())
+}
+
+pub(crate) fn prepare_loader_profile(
+    client: &reqwest::blocking::Client,
+    loader: &str,
     version_id: &str,
     requested_loader: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let loader_version = if let Some(loader) = requested_loader {
-        loader.to_owned()
+    let loader_version = if let Some(loader_version) = requested_loader {
+        loader_version.to_owned()
     } else {
+        if loader != "fabric" {
+            return Err(format!("A {loader} loader version must be specified."));
+        }
         let loaders = fetch_json(
             client,
             &format!("https://meta.fabricmc.net/v2/versions/loader/{version_id}"),
@@ -72,21 +133,26 @@ pub(crate) fn prepare_fabric_profile(
             .ok_or_else(|| format!("No Fabric loader is available for Minecraft {version_id}."))?
             .to_owned()
     };
-    let profile = fetch_json(
-        client,
-        &format!(
+    let profile_url = match loader {
+        "fabric" => format!(
             "https://meta.fabricmc.net/v2/versions/loader/{version_id}/{loader_version}/profile/json"
         ),
-    )?;
+        _ => return Err(format!("Unsupported modpack loader: {loader}.")),
+    };
+    let profile = fetch_json(client, &profile_url)?;
+    let main_class_prefix = match loader {
+        "fabric" => "net.fabricmc.loader",
+        _ => return Err(format!("Unsupported modpack loader: {loader}.")),
+    };
     if !profile["mainClass"]
         .as_str()
-        .is_some_and(|main_class| main_class.starts_with("net.fabricmc.loader"))
+        .is_some_and(|main_class| main_class.starts_with(main_class_prefix))
         || !profile["libraries"]
             .as_array()
             .is_some_and(|libraries| !libraries.is_empty())
     {
         return Err(format!(
-            "Fabric returned an incomplete launch profile for Minecraft {version_id}."
+            "{loader} returned an incomplete launch profile for Minecraft {version_id}."
         ));
     }
     Ok(profile)
@@ -107,7 +173,7 @@ pub(crate) fn launch_minecraft(
         java_path,
         offline_username,
         account,
-        use_fabric,
+        if use_fabric { Some("fabric") } else { None },
         minecraft_dir()?,
         None,
         true,
@@ -121,13 +187,14 @@ pub(crate) fn launch_minecraft_in_directory(
     java_path: &str,
     offline_username: String,
     account: Option<MinecraftAccount>,
-    use_fabric: bool,
+    loader: Option<&str>,
     game_dir: PathBuf,
     loader_version: Option<&str>,
     offline_skin: bool,
     events: &Sender<LaunchEvent>,
 ) -> Result<Child, String> {
     let use_offline_skin = offline_skin
+        && loader == Some("fabric")
         && account.is_none()
         && offline_skin_path(&offline_username).is_ok_and(|path| path.is_file());
     let send = |message: String| {
@@ -166,10 +233,23 @@ pub(crate) fn launch_minecraft_in_directory(
         .as_str()
         .ok_or("Mojang's version entry has no metadata URL.")?;
     let metadata = fetch_json(&client, version_url)?;
-    let fabric_profile = if use_fabric {
-        send("Preparing Fabric Loader…".into());
-        let profile = prepare_fabric_profile(&client, &version_id, loader_version)?;
-        if offline_skin {
+    let loader_profile = if let Some(loader) = loader {
+        let profile = if loader == "fabric" {
+            send("Preparing Fabric Loader…".into());
+            prepare_loader_profile(&client, loader, &version_id, loader_version)?
+        } else if loader == "forge" {
+            send("Preparing Forge Loader…".into());
+            prepare_forge_profile(
+                &client,
+                java_path,
+                &version_id,
+                loader_version.ok_or("Forge Loader version is missing.")?,
+                &game_dir,
+            )?
+        } else {
+            return Err(format!("Unsupported modpack loader: {loader}."));
+        };
+        if offline_skin && loader == "fabric" {
             remove_offline_skin_mods(&game_dir, &version_id)?;
         }
         if use_offline_skin {
@@ -227,14 +307,14 @@ pub(crate) fn launch_minecraft_in_directory(
     };
     let mut classpath = Vec::new();
     let mut seen_classpath = HashSet::new();
-    if let Some(profile) = &fabric_profile {
+    if let Some(profile) = &loader_profile {
         for library in profile["libraries"].as_array().into_iter().flatten() {
             if !library_allowed(library, os) {
                 continue;
             }
             let coordinate = library["name"]
                 .as_str()
-                .ok_or("Fabric returned a library without a Maven coordinate.")?;
+                .ok_or("Loader returned a library without a Maven coordinate.")?;
             let path = fabric_library_path_in(&game_dir, coordinate)?;
             let relative = path
                 .strip_prefix(game_dir.join("libraries"))
@@ -243,7 +323,7 @@ pub(crate) fn launch_minecraft_in_directory(
                 "{}/{}",
                 library["url"]
                     .as_str()
-                    .ok_or("Fabric returned a library without a Maven repository.")?
+                    .ok_or("Loader returned a library without a Maven repository.")?
                     .trim_end_matches('/'),
                 relative.to_string_lossy().replace('\\', "/")
             );
@@ -344,8 +424,8 @@ pub(crate) fn launch_minecraft_in_directory(
         } else {
             ":"
         });
-    if let Some(profile) = &fabric_profile {
-        verify_fabric_main_class(profile, &classpath, &game_dir)?;
+    if let Some(profile) = &loader_profile {
+        verify_loader_main_class(profile, loader.unwrap(), &classpath, &game_dir)?;
     }
     let game_dir_string = game_dir.to_string_lossy().into_owned();
     let assets_root = game_dir.join("assets").to_string_lossy().into_owned();
@@ -377,7 +457,7 @@ pub(crate) fn launch_minecraft_in_directory(
         ("${auth_player_name}", player_name),
         (
             "${version_name}",
-            fabric_profile
+            loader_profile
                 .as_ref()
                 .and_then(|profile| profile["id"].as_str())
                 .unwrap_or(&version_id),
@@ -420,7 +500,7 @@ pub(crate) fn launch_minecraft_in_directory(
     if let Some(args) = metadata["arguments"]["jvm"].as_array() {
         java_args.extend(expand_arguments(args, os, &replacements));
     }
-    if let Some(args) = fabric_profile
+    if let Some(args) = loader_profile
         .as_ref()
         .and_then(|profile| profile["arguments"]["jvm"].as_array())
     {
@@ -448,13 +528,13 @@ pub(crate) fn launch_minecraft_in_directory(
     } else {
         return Err("This Minecraft version has no supported launch arguments.".into());
     }
-    if let Some(args) = fabric_profile
+    if let Some(args) = loader_profile
         .as_ref()
         .and_then(|profile| profile["arguments"]["game"].as_array())
     {
         game_args.extend(expand_arguments(args, os, &replacements));
     }
-    let main_class = fabric_profile
+    let main_class = loader_profile
         .as_ref()
         .and_then(|profile| profile["mainClass"].as_str())
         .or_else(|| metadata["mainClass"].as_str())
@@ -587,15 +667,21 @@ pub(crate) fn replace_classpath_argument(arguments: &mut Vec<String>, classpath:
     arguments.extend(["-cp".into(), classpath.into()]);
 }
 
-fn verify_fabric_main_class(
+fn verify_loader_main_class(
     profile: &serde_json::Value,
+    loader_name: &str,
     classpath: &str,
     game_dir: &PathBuf,
 ) -> Result<(), String> {
     let main_class = profile["mainClass"]
         .as_str()
-        .ok_or("Fabric returned a launch profile without a main class.")?;
+        .ok_or("Loader returned a launch profile without a main class.")?;
     let class_file = format!("{}.class", main_class.replace('.', "/"));
+    let loader_coordinate = match loader_name {
+        "fabric" => "net.fabricmc:fabric-loader:",
+        "forge" => "net.minecraftforge:forge:",
+        _ => return Err(format!("Unsupported modpack loader: {loader_name}.")),
+    };
     let loader = profile["libraries"]
         .as_array()
         .into_iter()
@@ -603,10 +689,10 @@ fn verify_fabric_main_class(
         .find(|library| {
             library["name"]
                 .as_str()
-                .is_some_and(|name| name.starts_with("net.fabricmc:fabric-loader:"))
+                .is_some_and(|name| name.starts_with(loader_coordinate))
         })
         .and_then(|library| library["name"].as_str())
-        .ok_or("Fabric's launch profile has no fabric-loader library.")?;
+        .ok_or("Loader's launch profile has no loader library.")?;
     let loader_path = fabric_library_path_in(game_dir, loader)?;
     if !classpath
         .split(if cfg!(target_os = "windows") {
@@ -616,19 +702,21 @@ fn verify_fabric_main_class(
         })
         .any(|path| PathBuf::from(path) == loader_path)
     {
-        return Err("Fabric's loader is missing from Minecraft's classpath.".into());
+        return Err("Loader is missing from Minecraft's classpath.".into());
     }
     let file = fs::File::open(&loader_path).map_err(|error| {
         format!(
-            "Could not open Fabric's loader library {}: {error}",
+            "Could not open loader library {}: {error}",
             loader_path.display()
         )
     })?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|error| format!("Fabric's loader library is invalid: {error}"))?;
-    archive.by_name(&class_file).map_err(|error| {
-        format!("Fabric's loader library does not contain {class_file}: {error}")
-    })?;
+    if loader_name != "forge" {
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|error| format!("Loader library is invalid: {error}"))?;
+        archive
+            .by_name(&class_file)
+            .map_err(|error| format!("Loader library does not contain {class_file}: {error}"))?;
+    }
     Ok(())
 }
 

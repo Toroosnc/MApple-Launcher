@@ -27,6 +27,7 @@ pub(crate) struct InstalledModpack {
     pub(crate) name: String,
     pub(crate) version: String,
     pub(crate) game_version: String,
+    pub(crate) loader: String,
     pub(crate) loader_version: String,
     pub(crate) icon_url: Option<String>,
 }
@@ -37,6 +38,8 @@ struct ModpackMetadata {
     name: String,
     version: String,
     game_version: String,
+    #[serde(default = "fabric_loader")]
+    loader: String,
     loader_version: String,
     icon_url: Option<String>,
 }
@@ -58,10 +61,18 @@ pub(crate) fn search_modrinth(
         return Err("Project type must be mod or modpack.".into());
     }
     let client = modrinth_client()?;
+    let loader_facets = if project_type == "modpack" {
+        vec![
+            "categories:fabric".to_owned(),
+            "categories:forge".to_owned(),
+        ]
+    } else {
+        vec!["categories:fabric".to_owned()]
+    };
     let facets = serde_json::to_string(&[
         vec![format!("project_type:{project_type}")],
         vec![format!("versions:{game_version}")],
-        vec!["categories:fabric".to_owned()],
+        loader_facets,
     ])
     .map_err(|error| error.to_string())?;
     let response: serde_json::Value = client
@@ -337,6 +348,17 @@ fn safe_instance_id(id: &str) -> Result<&str, String> {
     Ok(id)
 }
 
+fn modpack_loader(loaders: &serde_json::Value) -> Option<&'static str> {
+    let loaders = loaders.as_array()?;
+    ["fabric", "forge"]
+        .into_iter()
+        .find(|loader| loaders.iter().any(|value| value.as_str() == Some(loader)))
+}
+
+fn fabric_loader() -> String {
+    "fabric".into()
+}
+
 fn safe_pack_path(root: &Path, path: &str) -> Result<PathBuf, String> {
     if path.contains('\\') {
         return Err("Modpack contains an unsafe file path.".into());
@@ -471,12 +493,10 @@ pub(crate) fn install_modpack(
                 version["game_versions"]
                     .as_array()
                     .is_some_and(|versions| versions.iter().any(|entry| entry == game_version))
-                    && version["loaders"]
-                        .as_array()
-                        .is_some_and(|loaders| loaders.iter().any(|loader| loader == "fabric"))
+                    && modpack_loader(&version["loaders"]).is_some()
             })
         })
-        .ok_or("This modpack has no Fabric version for the selected Minecraft version.")?;
+        .ok_or("This modpack has no Fabric or Forge version for the selected Minecraft version.")?;
     let file = version["files"]
         .as_array()
         .and_then(|files| {
@@ -546,26 +566,52 @@ pub(crate) fn install_modpack(
         .ok_or("Modrinth pack has no dependencies.")?;
     if dependencies
         .keys()
-        .any(|key| key != "minecraft" && key != "fabric-loader")
+        .any(|key| key != "minecraft" && key != "fabric-loader" && key != "forge")
     {
-        return Err("This modpack uses an unsupported loader. Only Fabric modpacks are currently supported.".into());
+        return Err("This modpack uses an unsupported loader. Only Fabric and Forge modpacks are currently supported.".into());
     }
     let game_version = dependencies
         .get("minecraft")
         .and_then(serde_json::Value::as_str)
         .ok_or("Modrinth pack does not specify a Minecraft version.")?
         .to_owned();
+    let loader = ["fabric", "forge"]
+        .into_iter()
+        .find(|loader| {
+            dependencies.contains_key(if *loader == "forge" {
+                "forge"
+            } else {
+                "fabric-loader"
+            })
+        })
+        .ok_or("This modpack does not specify a supported loader.")?;
+    if !version["loaders"]
+        .as_array()
+        .is_some_and(|loaders| loaders.iter().any(|value| value == loader))
+    {
+        return Err("Modrinth pack loader metadata does not match its selected version.".into());
+    }
+    let loader_key = if loader == "forge" {
+        "forge"
+    } else {
+        "fabric-loader"
+    };
     let loader_version = dependencies
-        .get("fabric-loader")
+        .get(loader_key)
         .and_then(serde_json::Value::as_str)
-        .ok_or("This modpack does not specify Fabric Loader.")?
+        .ok_or("This modpack does not specify its selected loader version.")?
         .to_owned();
     if loader_version.is_empty()
         || !loader_version
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'+'))
     {
-        return Err("Modrinth pack contains an invalid Fabric Loader version.".into());
+        return Err("Modrinth pack contains an invalid loader version.".into());
+    }
+    if dependencies.contains_key("fabric-loader") != (loader == "fabric")
+        || dependencies.contains_key("forge") != (loader == "forge")
+    {
+        return Err("Modrinth pack loader metadata does not match its selected version.".into());
     }
     let root = instances_dir()?;
     let instance_dir = root.join(project_id);
@@ -592,7 +638,8 @@ pub(crate) fn install_modpack(
                 .unwrap_or("unknown")
                 .to_owned(),
             game_version,
-            loader_version,
+            loader: loader.to_owned(),
+            loader_version: loader_version.clone(),
             icon_url: icon_url.map(str::to_owned),
         };
         fs::write(
@@ -605,6 +652,7 @@ pub(crate) fn install_modpack(
             name: metadata.name,
             version: metadata.version,
             game_version: metadata.game_version,
+            loader: metadata.loader,
             loader_version: metadata.loader_version,
             icon_url: metadata.icon_url,
         })
@@ -643,6 +691,7 @@ pub(crate) fn installed_modpacks() -> Result<Vec<InstalledModpack>, String> {
             name: metadata.name,
             version: metadata.version,
             game_version: metadata.game_version,
+            loader: metadata.loader,
             loader_version: metadata.loader_version,
             icon_url: metadata.icon_url,
         })
@@ -668,6 +717,7 @@ pub(crate) fn modpack_instance(project_id: &str) -> Result<(InstalledModpack, Pa
             name: metadata.name,
             version: metadata.version,
             game_version: metadata.game_version,
+            loader: metadata.loader,
             loader_version: metadata.loader_version,
             icon_url: metadata.icon_url,
         },
@@ -780,6 +830,23 @@ mod tests {
         assert!(safe_pack_path(root, r"..\outside.jar").is_err());
         assert!(safe_instance_id("../pack").is_err());
         assert!(safe_instance_id("valid-pack_123").is_ok());
+    }
+
+    #[test]
+    fn modpack_loader_selection_supports_forge_and_legacy_metadata_defaults_to_fabric() {
+        assert_eq!(modpack_loader(&serde_json::json!(["forge"])), Some("forge"));
+        assert_eq!(modpack_loader(&serde_json::json!(["neoforge"])), None);
+
+        let metadata: ModpackMetadata = serde_json::from_value(serde_json::json!({
+            "id": "legacy-pack",
+            "name": "Legacy Pack",
+            "version": "1.0",
+            "game_version": "1.20.1",
+            "loader_version": "0.15.0",
+            "icon_url": null
+        }))
+        .unwrap();
+        assert_eq!(metadata.loader, "fabric");
     }
 }
 
